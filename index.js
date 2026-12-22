@@ -2,25 +2,52 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
-const { connectDB } = require('./config/db');
+const { connectDB, sequelize } = require('./config/db');
 const apiRoutes = require('./routes/api');
 
 const app = express();
 
+// Diperlukan agar express-rate-limit membaca IP klien asli di balik reverse proxy (Vercel)
+app.set('trust proxy', 1);
+
+// Konfigurasi CORS allowlist (tetap izinkan request tanpa header Origin untuk klien Android/Postman/cURL)
+const parseAllowedOrigins = () =>
+  String(process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) {
+      return callback(null, true);
+    }
+    const allowedOrigins = parseAllowedOrigins();
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    const err = new Error('Origin tidak diizinkan oleh kebijakan CORS.');
+    err.status = 403;
+    err.code = 'CORS_NOT_ALLOWED';
+    return callback(err);
+  },
+  credentials: true,
+};
+
 // Middleware Global
-app.use(cors());
+app.use(cors(corsOptions));
 app.use(express.json());
 
-// Request Logger sederhana
+// Request Logger sederhana (tanpa query string agar parameter sensitif tidak tercatat)
 app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
   next();
 });
 
 // Routing API
 app.use('/api', apiRoutes);
 
-// Health check endpoint
+// Health check endpoint (kontrak lama tidak diubah)
 app.get('/', (req, res) => {
   res.json({
     status: 'online',
@@ -30,19 +57,48 @@ app.get('/', (req, res) => {
   });
 });
 
+// Health check dengan verifikasi konektivitas database (tanpa membocorkan detail internal)
+app.get('/health', async (req, res) => {
+  const timestamp = new Date().toISOString();
+  try {
+    await sequelize.query('SELECT 1');
+    return res.status(200).json({
+      status: 'ok',
+      database: 'ok',
+      timestamp,
+    });
+  } catch (error) {
+    console.error('[Health] Database check failed:', error.code || error.name);
+    return res.status(503).json({
+      status: 'error',
+      database: 'error',
+      timestamp,
+    });
+  }
+});
+
 // Global 404 handler
 app.use((req, res) => {
   res.status(404).json({
-    message: `Endpoint ${req.method} ${req.originalUrl} tidak ditemukan.`,
+    message: `Endpoint ${req.method} ${req.path} tidak ditemukan.`,
   });
 });
 
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (err && err.code === 'CORS_NOT_ALLOWED') {
+    return res.status(403).json({
+      message: 'Origin tidak diizinkan oleh kebijakan CORS.',
+    });
+  }
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err))) {
+    return res.status(400).json({
+      message: 'Format JSON pada request body tidak valid.',
+    });
+  }
   console.error('Unhandled server error:', err);
-  res.status(500).json({
+  return res.status(500).json({
     message: 'Terjadi kesalahan internal server.',
-    error: err.message,
   });
 });
 
