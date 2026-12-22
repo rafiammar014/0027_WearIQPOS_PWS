@@ -20,6 +20,9 @@ module.exports = (sequelize) => {
       tipe_insight: {
         type: DataTypes.STRING(50),
         allowNull: false,
+        validate: {
+          isIn: [['RESTOCK_PREDICTION', 'BESTSELLER_TREND', 'REVENUE_SUMMARY']],
+        },
       },
       judul_insight: {
         type: DataTypes.STRING(150),
@@ -44,6 +47,10 @@ module.exports = (sequelize) => {
       createdAt: 'created_at',
       updatedAt: false,
       underscored: true,
+      indexes: [
+        { name: 'idx_ai_insight_logs_user_id', fields: ['user_id'] },
+        { name: 'idx_ai_insight_logs_created_at', fields: ['created_at'] },
+      ],
     }
   );
 

@@ -12,6 +12,7 @@ module.exports = (sequelize) => {
       nama_kategori: {
         type: DataTypes.STRING(100),
         allowNull: false,
+        unique: true,
       },
       deskripsi: {
         type: DataTypes.TEXT,

@@ -41,21 +41,33 @@ module.exports = (sequelize) => {
         type: DataTypes.DECIMAL(12, 2),
         allowNull: false,
         defaultValue: 0,
+        validate: {
+          min: 0,
+        },
       },
       harga_jual: {
         type: DataTypes.DECIMAL(12, 2),
         allowNull: false,
         defaultValue: 0,
+        validate: {
+          min: 0,
+        },
       },
       stok: {
         type: DataTypes.INTEGER,
         allowNull: false,
         defaultValue: 0,
+        validate: {
+          min: 0,
+        },
       },
       batas_stok_min: {
         type: DataTypes.INTEGER,
         allowNull: false,
         defaultValue: 5,
+        validate: {
+          min: 0,
+        },
       },
       local_image_uri: {
         type: DataTypes.TEXT,
@@ -73,6 +85,10 @@ module.exports = (sequelize) => {
       createdAt: false,
       updatedAt: 'updated_at',
       underscored: true,
+      indexes: [
+        { name: 'idx_product_variants_category_id', fields: ['category_id'] },
+        { name: 'idx_product_variants_is_active', fields: ['is_active'] },
+      ],
     }
   );
 
