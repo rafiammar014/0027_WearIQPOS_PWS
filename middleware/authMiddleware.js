@@ -1,14 +1,19 @@
 const jwt = require('jsonwebtoken');
 const { User } = require('../models');
+const { parsePositiveInt } = require('../utils/validators');
 
-const getAccessSecret = () =>
-  process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET;
+const getAccessSecret = () => (process.env.JWT_ACCESS_SECRET || '').trim();
+
+if (!getAccessSecret()) {
+  console.warn('[Auth] PERINGATAN: JWT_ACCESS_SECRET belum diatur di environment.');
+}
 
 const verifyToken = async (req, res, next) => {
   const accessSecret = getAccessSecret();
   if (!accessSecret) {
+    console.error('[Auth] verifyToken gagal: JWT_ACCESS_SECRET belum diatur.');
     return res.status(500).json({
-      message: 'Konfigurasi JWT_ACCESS_SECRET belum diatur di server.',
+      message: 'Konfigurasi autentikasi server belum lengkap.',
     });
   }
 
@@ -22,8 +27,20 @@ const verifyToken = async (req, res, next) => {
   const token = authHeader.split(' ')[1];
   try {
     const decoded = jwt.verify(token, accessSecret);
+    if (!decoded || decoded.id === undefined || decoded.id === null) {
+      return res.status(401).json({
+        message: 'Token tidak valid atau telah kedaluwarsa.',
+      });
+    }
 
-    const user = await User.findByPk(decoded.id, {
+    const userId = parsePositiveInt(decoded.id);
+    if (!userId) {
+      return res.status(401).json({
+        message: 'Token tidak valid atau telah kedaluwarsa.',
+      });
+    }
+
+    const user = await User.findByPk(userId, {
       attributes: [
         'id',
         'nama_lengkap',
@@ -57,9 +74,18 @@ const verifyToken = async (req, res, next) => {
 
     next();
   } catch (error) {
-    return res.status(401).json({
-      message: 'Token tidak valid atau telah kedaluwarsa.',
-      error: error.message,
+    if (
+      error.name === 'JsonWebTokenError' ||
+      error.name === 'TokenExpiredError' ||
+      error.name === 'NotBeforeError'
+    ) {
+      return res.status(401).json({
+        message: 'Token tidak valid atau telah kedaluwarsa.',
+      });
+    }
+    console.error('[Auth] Error in verifyToken:', error);
+    return res.status(500).json({
+      message: 'Terjadi kesalahan pada server saat verifikasi sesi.',
     });
   }
 };

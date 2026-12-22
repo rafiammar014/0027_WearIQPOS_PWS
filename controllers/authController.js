@@ -3,35 +3,35 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Op, fn, col, where } = require('sequelize');
 const { sequelize, User } = require('../models');
+const { EMAIL_PATTERN, parsePositiveInt } = require('../utils/validators');
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const getAccessSecret = () => (process.env.JWT_ACCESS_SECRET || '').trim();
+const getRefreshSecret = () => (process.env.JWT_REFRESH_SECRET || '').trim();
 
-const getAccessSecret = () =>
-  process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET;
-
-const getRefreshSecret = () =>
-  process.env.JWT_REFRESH_SECRET ||
-  process.env.JWT_ACCESS_SECRET ||
-  process.env.JWT_SECRET;
-
-const ACCESS_EXPIRES_IN =
+const ACCESS_EXPIRES_IN = (
   process.env.JWT_ACCESS_EXPIRES ||
   process.env.JWT_EXPIRES_IN ||
-  process.env.JWT_ACCESS_EXPIRATION ||
-  '15m';
+  '15m'
+).trim();
 
-const REFRESH_EXPIRES_IN =
+const REFRESH_EXPIRES_IN = (
   process.env.JWT_REFRESH_EXPIRES ||
   process.env.JWT_REFRESH_EXPIRES_IN ||
-  process.env.JWT_REFRESH_EXPIRATION ||
-  '7d';
+  '7d'
+).trim();
+
+if (!getAccessSecret() || !getRefreshSecret()) {
+  console.warn('[Auth] PERINGATAN: JWT_ACCESS_SECRET dan/atau JWT_REFRESH_SECRET belum diatur di environment.');
+}
 
 const generateTokens = (user) => {
   const accessSecret = getAccessSecret();
   const refreshSecret = getRefreshSecret();
 
   if (!accessSecret || !refreshSecret) {
-    throw new Error('JWT_ACCESS_SECRET dan JWT_REFRESH_SECRET wajib diatur di .env');
+    const err = new Error('JWT_SECRET_MISSING');
+    err.code = 'JWT_SECRET_MISSING';
+    throw err;
   }
 
   const payload = {
@@ -66,31 +66,41 @@ const mapAuthUser = (user) => ({
 });
 
 exports.register = async (req, res) => {
+  const body = req.body || {};
+  const { nama_lengkap, username, email, password } = body;
+
+  const cleanName = typeof nama_lengkap === 'string' ? nama_lengkap.trim() : '';
+  const cleanUsername = typeof username === 'string' ? username.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+
+  if (
+    !cleanName ||
+    !cleanUsername ||
+    !cleanEmail ||
+    password === undefined ||
+    password === null ||
+    password === ''
+  ) {
+    return res.status(400).json({
+      message: 'Semua kolom registrasi wajib diisi.',
+    });
+  }
+
+  if (!EMAIL_PATTERN.test(cleanEmail)) {
+    return res.status(400).json({ message: 'Format email tidak valid.' });
+  }
+
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({ message: 'Password minimal 6 karakter.' });
+  }
+
+  if (!getAccessSecret() || !getRefreshSecret()) {
+    console.error('[Auth] register gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
+    return res.status(500).json({ message: 'Konfigurasi autentikasi server belum lengkap.' });
+  }
+
   const t = await sequelize.transaction();
   try {
-    const { nama_lengkap, username, email, password, role } = req.body || {};
-
-    if (!nama_lengkap || !username || !email || !password) {
-      await t.rollback();
-      return res.status(400).json({
-        message: 'Semua kolom registrasi wajib diisi.',
-      });
-    }
-
-    const cleanName = String(nama_lengkap).trim();
-    const cleanUsername = String(username).trim();
-    const cleanEmail = String(email).trim();
-
-    if (!EMAIL_PATTERN.test(cleanEmail)) {
-      await t.rollback();
-      return res.status(400).json({ message: 'Format email tidak valid.' });
-    }
-
-    if (String(password).length < 6) {
-      await t.rollback();
-      return res.status(400).json({ message: 'Password minimal 6 karakter.' });
-    }
-
     const existingUser = await User.findOne({
       attributes: ['id'],
       where: {
@@ -111,7 +121,10 @@ exports.register = async (req, res) => {
 
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
-    const userRole = String(role || '').toUpperCase() === 'OWNER' ? 'OWNER' : 'KASIR';
+
+    // Registrasi publik selalu diberi role KASIR untuk mencegah privilege escalation (SEC-01).
+    // Akun OWNER hanya dibuat melalui seeder database atau endpoint manajemen user oleh OWNER.
+    const userRole = 'KASIR';
 
     const newUser = await User.create(
       {
@@ -136,7 +149,13 @@ exports.register = async (req, res) => {
       user: mapAuthUser(newUser),
     });
   } catch (error) {
-    if (!t.finished) await t.rollback();
+    if (!t.finished) {
+      try {
+        await t.rollback();
+      } catch (_) {
+        // ignore rollback error
+      }
+    }
     if (error.name === 'SequelizeUniqueConstraintError') {
       return res.status(409).json({
         message: 'Email atau username sudah terdaftar.',
@@ -145,7 +164,6 @@ exports.register = async (req, res) => {
     console.error('Error in register:', error);
     return res.status(500).json({
       message: 'Terjadi kesalahan pada server saat registrasi.',
-      error: error.message,
     });
   }
 };
@@ -153,12 +171,20 @@ exports.register = async (req, res) => {
 exports.login = async (req, res) => {
   try {
     const body = req.body || {};
-    const identifier = String(body.email ?? body.identifier ?? body.username ?? '').trim();
+    const rawIdentifier = body.email ?? body.identifier ?? body.username;
+    const identifier = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : '';
     const { password } = body;
 
-    if (!identifier || !password) {
+    if (!identifier || typeof password !== 'string' || !password) {
       return res.status(400).json({
         message: 'Email dan password wajib diisi.',
+      });
+    }
+
+    if (!getAccessSecret() || !getRefreshSecret()) {
+      console.error('[Auth] login gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
+      return res.status(500).json({
+        message: 'Konfigurasi autentikasi server belum lengkap.',
       });
     }
 
@@ -202,7 +228,6 @@ exports.login = async (req, res) => {
     console.error('Error in login:', error);
     return res.status(500).json({
       message: 'Terjadi kesalahan pada server saat login.',
-      error: error.message,
     });
   }
 };
@@ -210,32 +235,42 @@ exports.login = async (req, res) => {
 exports.refreshToken = async (req, res) => {
   try {
     const { refresh_token } = req.body || {};
-    if (!refresh_token) {
+    if (!refresh_token || typeof refresh_token !== 'string') {
       return res.status(401).json({
         success: false,
         message: 'Refresh token wajib disertakan.',
       });
     }
 
+    const accessSecret = getAccessSecret();
     const refreshSecret = getRefreshSecret();
-    if (!refreshSecret) {
+    if (!accessSecret || !refreshSecret) {
+      console.error('[Auth] refreshToken gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
       return res.status(500).json({
         success: false,
-        message: 'Konfigurasi JWT_REFRESH_SECRET belum diatur di server.',
+        message: 'Konfigurasi autentikasi server belum lengkap.',
       });
     }
 
     let decoded;
     try {
       decoded = jwt.verify(refresh_token, refreshSecret);
-    } catch (err) {
+    } catch (_) {
       return res.status(401).json({
         success: false,
         message: 'Refresh token tidak valid atau kedaluwarsa.',
       });
     }
 
-    const user = await User.findByPk(decoded.id);
+    const userId = parsePositiveInt(decoded?.id);
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token tidak valid atau kedaluwarsa.',
+      });
+    }
+
+    const user = await User.findByPk(userId);
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -273,7 +308,6 @@ exports.refreshToken = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Gagal memperbarui token.',
-      error: error.message,
     });
   }
 };
@@ -285,7 +319,7 @@ exports.logout = async (req, res) => {
         { refresh_token: null },
         { where: { id: req.user.id } }
       );
-    } else if (req.body && req.body.refresh_token) {
+    } else if (req.body && typeof req.body.refresh_token === 'string' && req.body.refresh_token) {
       await User.update(
         { refresh_token: null },
         { where: { refresh_token: req.body.refresh_token } }
@@ -301,7 +335,6 @@ exports.logout = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Gagal melakukan logout.',
-      error: error.message,
     });
   }
 };
