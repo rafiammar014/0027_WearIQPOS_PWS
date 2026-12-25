@@ -2,6 +2,8 @@ require('dotenv').config();
 
 const TYPES = ['RESTOCK_PREDICTION', 'BESTSELLER_TREND', 'REVENUE_SUMMARY'];
 const PROVIDERS = ['AUTO', 'GEMINI_1', 'GEMINI_2', 'OPENAI'];
+const TOTAL_AI_TIMEOUT_MS = 40000;
+const SINGLE_CALL_TIMEOUT_MS = 22000;
 
 const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash',
@@ -11,10 +13,11 @@ const GEMINI_FALLBACK_MODELS = [
 ];
 
 class AiProviderError extends Error {
-  constructor(message, status = 502) {
+  constructor(message, status = 502, isNetworkError = false) {
     super(message);
     this.name = 'AiProviderError';
     this.status = status;
+    this.isNetworkError = isNetworkError;
     this.isAiProviderError = true;
   }
 }
@@ -63,7 +66,12 @@ const config = {
 const promptFor = (type, data) =>
   `Anda adalah analis bisnis toko pakaian WearIQ POS. Buat analisis Bahasa Indonesia tipe ${type} berdasarkan data 30 hari berikut:\n${JSON.stringify(data, null, 2)}\nGunakan penomoran dan subjudul biasa tanpa markdown, simbol bintang, pagar, backtick, atau dekorasi. Sebutkan nama produk, SKU, ukuran, warna, serta angka konkret. Berikan temuan, risiko, dan rekomendasi Owner.`;
 
-async function callSingleModel(name, model, apiKey, type, data) {
+async function callSingleModel(name, model, apiKey, type, data, deadlineAt) {
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 1000) {
+    throw new AiProviderError('batas waktu total AI tercapai', 504, true);
+  }
+
   const agent = config[name];
   const prompt = promptFor(type, data);
   const headers = { 'Content-Type': 'application/json' };
@@ -90,20 +98,21 @@ async function callSingleModel(name, model, apiKey, type, data) {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(22000),
+      signal: AbortSignal.timeout(Math.min(SINGLE_CALL_TIMEOUT_MS, remainingMs)),
     });
   } catch (networkErr) {
+    const isTimeout = networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError';
     throw new AiProviderError(
-      networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError'
-        ? 'timeout'
-        : `gangguan jaringan (${networkErr?.name || 'Error'})`
+      isTimeout ? 'timeout' : `gangguan jaringan (${networkErr?.name || 'Error'})`,
+      504,
+      true
     );
   }
 
   const raw = await response.text();
   if (!response.ok) {
     console.error(`[AI] ${name} (${model}) HTTP ${response.status}: ${summarizeVendorError(raw)}`);
-    throw new AiProviderError(`HTTP ${response.status}`, response.status);
+    throw new AiProviderError(`HTTP ${response.status}`, response.status, false);
   }
 
   let json;
@@ -125,7 +134,7 @@ async function callSingleModel(name, model, apiKey, type, data) {
   return { text: cleaned, providerUsed: name, modelUsed: model };
 }
 
-async function callAgent(name, type, data) {
+async function callAgent(name, type, data, deadlineAt) {
   const agent = config[name];
   const apiKey = (process.env[agent.key] || '').trim();
   if (!apiKey) {
@@ -133,19 +142,24 @@ async function callAgent(name, type, data) {
   }
 
   if (name === 'OPENAI') {
-    return callSingleModel(name, agent.model, apiKey, type, data);
+    return callSingleModel(name, agent.model, apiKey, type, data, deadlineAt);
   }
 
-  // Untuk agent Gemini, coba model utama terlebih dahulu, lalu fallback jika 503/404/429/timeout
   const modelsToTry = [agent.model, ...GEMINI_FALLBACK_MODELS.filter((m) => m !== agent.model)];
   let lastError;
 
   for (const model of modelsToTry) {
+    if (deadlineAt - Date.now() <= 1000) {
+      throw lastError || new AiProviderError('batas waktu total AI tercapai', 504, true);
+    }
     try {
-      return await callSingleModel(name, model, apiKey, type, data);
+      return await callSingleModel(name, model, apiKey, type, data, deadlineAt);
     } catch (error) {
       lastError = error;
       const isRetryable =
+        error.isNetworkError ||
+        error.status === 500 ||
+        error.status === 502 ||
         error.status === 503 ||
         error.status === 404 ||
         error.status === 429 ||
@@ -165,17 +179,22 @@ async function generateStoreInsight(type, contextData, provider = 'AUTO') {
   if (!TYPES.includes(type)) throw new Error('Tipe insight tidak valid.');
   if (!PROVIDERS.includes(provider)) throw new Error('Provider AI tidak valid.');
 
+  const deadlineAt = Date.now() + TOTAL_AI_TIMEOUT_MS;
   const names = provider === 'AUTO' ? ['GEMINI_1', 'GEMINI_2', 'OPENAI'] : [provider];
   const failures = [];
 
   for (const name of names) {
+    if (deadlineAt - Date.now() <= 1000) {
+      failures.push(`${name}: batas waktu total AI tercapai`);
+      break;
+    }
     if (!process.env[config[name].key]?.trim()) {
       failures.push(`${name}: API key kosong`);
       if (provider !== 'AUTO') break;
       continue;
     }
     try {
-      const result = await callAgent(name, type, contextData);
+      const result = await callAgent(name, type, contextData, deadlineAt);
       console.log(`[AI] Sukses menghasilkan analisis via ${result.providerUsed} (${result.modelUsed})`);
       return result;
     } catch (error) {

@@ -15,6 +15,17 @@ const authLimiter = rateLimit({
   },
 });
 
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseLimit(process.env.REFRESH_RATE_LIMIT_MAX, 120),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Terlalu banyak permintaan pembaruan token. Silakan coba lagi sebentar.',
+  },
+});
+
 const aiGenerateLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: parseLimit(process.env.AI_RATE_LIMIT_MAX, 15),
@@ -29,5 +40,6 @@ const aiGenerateLimiter = rateLimit({
 
 module.exports = {
   authLimiter,
+  refreshLimiter,
   aiGenerateLimiter,
 };
