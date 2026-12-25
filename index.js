@@ -1,14 +1,44 @@
 const express = require('express');
 const cors = require('cors');
+const swaggerUi = require('swagger-ui-express');
 require('dotenv').config();
 
 const { connectDB, sequelize } = require('./config/db');
 const apiRoutes = require('./routes/api');
+const openApiSpec = require('./docs/openapi');
+
+const SWAGGER_UI_CDN = 'https://unpkg.com/swagger-ui-dist@5.18.2';
+const swaggerOptions = {
+  swaggerOptions: {
+    url: '/api-docs.json',
+    persistAuthorization: true,
+  },
+  customSiteTitle: 'WearIQ POS API Docs',
+  customCssUrl: `${SWAGGER_UI_CDN}/swagger-ui.css`,
+  customJs: [
+    `${SWAGGER_UI_CDN}/swagger-ui-bundle.js`,
+    `${SWAGGER_UI_CDN}/swagger-ui-standalone-preset.js`,
+  ],
+};
 
 const app = express();
+app.disable('x-powered-by');
 
-// Diperlukan agar express-rate-limit membaca IP klien asli di balik reverse proxy (Vercel)
-app.set('trust proxy', 1);
+// Diperlukan agar express-rate-limit membaca IP klien asli di balik reverse proxy (Vercel).
+// Default 1 untuk Vercel; dapat dikonfigurasi via env TRUST_PROXY (false, true, angka, dsb.).
+const parseTrustProxy = (raw) => {
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const trimmed = String(raw).trim().toLowerCase();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (/^\d+$/.test(trimmed)) return parseInt(trimmed, 10);
+  return String(raw).trim();
+};
+
+const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+if (trustProxy !== false) {
+  app.set('trust proxy', trustProxy);
+}
 
 // Konfigurasi CORS allowlist (tetap izinkan request tanpa header Origin untuk klien Android/Postman/cURL)
 const parseAllowedOrigins = () =>
@@ -34,7 +64,14 @@ const corsOptions = {
   credentials: true,
 };
 
-// Middleware Global
+// Middleware Global (security headers dasar)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-XSS-Protection', '0');
+  next();
+});
 app.use(cors(corsOptions));
 app.use(express.json());
 
@@ -43,6 +80,13 @@ app.use((req, res, next) => {
   console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
   next();
 });
+
+// Dokumentasi interaktif OpenAPI 3.0 / Swagger UI (kompatibel Vercel Serverless via CDN)
+app.get('/api-docs.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.status(200).json(openApiSpec);
+});
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(null, swaggerOptions));
 
 // Routing API
 app.use('/api', apiRoutes);
@@ -96,6 +140,12 @@ app.use((err, req, res, next) => {
       message: 'Format JSON pada request body tidak valid.',
     });
   }
+  const pgCode = err?.original?.code || err?.parent?.code || err?.code;
+  if (pgCode === '22001' || pgCode === '22003') {
+    return res.status(400).json({
+      message: 'Nilai input melebihi batas panjang atau kapasitas yang diizinkan.',
+    });
+  }
   console.error('Unhandled server error:', err);
   return res.status(500).json({
     message: 'Terjadi kesalahan internal server.',
@@ -113,12 +163,35 @@ if (require.main === module) {
       console.error('Peringatan: gagal koneksi database saat startup:', err.message);
     })
     .finally(() => {
-      app.listen(PORT, '0.0.0.0', () => {
+      const server = app.listen(PORT, '0.0.0.0', () => {
         console.log('====================================================');
         console.log(`WearIQ POS Server aktif pada: http://localhost:${PORT}`);
         console.log(`Alamat untuk Android Emulator: http://10.0.2.2:${PORT}/api/`);
         console.log('====================================================');
       });
+
+      const shutdown = (signal) => {
+        console.log(`\n[${signal}] Menutup server WearIQ POS secara aman...`);
+        server.close(async () => {
+          try {
+            if (sequelize && typeof sequelize.close === 'function') {
+              await sequelize.close();
+            }
+            console.log('Server dan koneksi database berhasil ditutup.');
+            process.exit(0);
+          } catch (err) {
+            console.error('Gagal menutup koneksi database:', err.message);
+            process.exit(1);
+          }
+        });
+        setTimeout(() => {
+          console.error('Shutdown paksa karena timeout.');
+          process.exit(1);
+        }, 10000).unref();
+      };
+
+      process.on('SIGTERM', () => shutdown('SIGTERM'));
+      process.on('SIGINT', () => shutdown('SIGINT'));
     });
 }
 
