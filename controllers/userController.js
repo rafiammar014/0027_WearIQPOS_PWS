@@ -1,7 +1,13 @@
 const bcrypt = require('bcryptjs');
 const { Op, fn, col, where } = require('sequelize');
-const { User, Transaction, AiInsightLog } = require('../models');
-const { EMAIL_PATTERN, parsePositiveInt } = require('../utils/validators');
+const { User, UserSession, Transaction, AiInsightLog } = require('../models');
+const {
+  EMAIL_PATTERN,
+  MAX_LENGTHS,
+  parsePositiveInt,
+  validateUsername,
+  parsePagination,
+} = require('../utils/validators');
 
 const VALID_ROLES = ['OWNER', 'KASIR'];
 const PUBLIC_ATTRIBUTES = [
@@ -15,7 +21,6 @@ const PUBLIC_ATTRIBUTES = [
 ];
 
 const envelope = (success, message, data = null) => ({ success, message, data });
-const normalize = (value) => (typeof value === 'string' ? value.trim() : value);
 
 const mapUserRow = (row) => ({
   id: String(row.id),
@@ -37,24 +42,27 @@ function validate(payload, partial = false) {
     if (typeof payload.nama_lengkap !== 'string' || !payload.nama_lengkap.trim()) {
       return 'Nama lengkap tidak boleh kosong.';
     }
+    if (payload.nama_lengkap.trim().length > MAX_LENGTHS.nama_lengkap) {
+      return `Nama lengkap maksimal ${MAX_LENGTHS.nama_lengkap} karakter.`;
+    }
   }
   if (payload.username !== undefined) {
-    const uname = normalize(payload.username);
-    if (typeof uname !== 'string' || !uname || uname.length < 3) {
-      return 'Username minimal 3 karakter.';
-    }
-    if (/\s/.test(uname)) {
-      return 'Username tidak boleh mengandung spasi.';
-    }
+    const unameErr = validateUsername(payload.username);
+    if (unameErr) return unameErr;
   }
   if (payload.email !== undefined) {
-    const email = normalize(payload.email);
-    if (typeof email !== 'string' || !EMAIL_PATTERN.test(email)) {
+    if (typeof payload.email !== 'string') {
+      return 'Format email tidak valid.';
+    }
+    const email = payload.email.trim();
+    if (email.length > MAX_LENGTHS.email || !EMAIL_PATTERN.test(email)) {
       return 'Format email tidak valid.';
     }
   }
-  if (payload.role !== undefined && !VALID_ROLES.includes(payload.role)) {
-    return 'Role hanya boleh OWNER atau KASIR.';
+  if (payload.role !== undefined) {
+    if (typeof payload.role !== 'string' || !VALID_ROLES.includes(payload.role)) {
+      return 'Role hanya boleh OWNER atau KASIR.';
+    }
   }
   if (payload.password !== undefined && payload.password !== null && payload.password !== '') {
     if (typeof payload.password !== 'string' || payload.password.length < 6) {
@@ -69,6 +77,11 @@ function validate(payload, partial = false) {
 
 exports.getUsers = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query, 50, 100);
+    if (pagination.error) {
+      return res.status(400).json(envelope(false, pagination.error));
+    }
+
     const { search, role, include_inactive } = req.query;
     const conditions = {};
 
@@ -85,18 +98,34 @@ exports.getUsers = async (req, res) => {
       ];
     }
 
-    if (role && VALID_ROLES.includes(role)) {
-      conditions.role = role;
+    const normalizedRole = typeof role === 'string' ? role.trim().toUpperCase() : '';
+    if (normalizedRole && VALID_ROLES.includes(normalizedRole)) {
+      conditions.role = normalizedRole;
     }
 
-    const users = await User.findAll({
+    const queryOptions = {
       attributes: PUBLIC_ATTRIBUTES,
       where: conditions,
       order: [
         ['is_active', 'DESC'],
         ['created_at', 'DESC'],
       ],
-    });
+    };
+
+    let users;
+    if (pagination.enabled) {
+      const { count, rows } = await User.findAndCountAll({
+        ...queryOptions,
+        limit: pagination.limit,
+        offset: pagination.offset,
+      });
+      res.setHeader('X-Total-Count', String(count));
+      res.setHeader('X-Page', String(pagination.page));
+      res.setHeader('X-Limit', String(pagination.limit));
+      users = rows;
+    } else {
+      users = await User.findAll(queryOptions);
+    }
 
     return res.json(envelope(true, 'Daftar pengguna berhasil dimuat.', users.map(mapUserRow)));
   } catch (error) {
@@ -194,22 +223,29 @@ exports.updateUser = async (req, res) => {
       return res.status(409).json(envelope(false, 'Username atau email sudah digunakan pengguna lain.'));
     }
 
-    const nextPasswordHash =
-      typeof body.password === 'string' && body.password
-        ? await bcrypt.hash(body.password, 10)
-        : user.password_hash;
+    const passwordChanged = typeof body.password === 'string' && body.password.length > 0;
+    const nextPasswordHash = passwordChanged
+      ? await bcrypt.hash(body.password, 10)
+      : user.password_hash;
+    const nextRole = body.role !== undefined ? body.role : user.role;
+    const roleChanged = nextRole !== user.role;
     const nextIsActive = body.is_active !== undefined ? body.is_active : user.is_active;
-    const nextRefreshToken = nextIsActive === false ? null : user.refresh_token;
+    const shouldRevokeSessions = nextIsActive === false || passwordChanged || roleChanged;
+    const nextRefreshToken = shouldRevokeSessions ? null : user.refresh_token;
 
     await user.update({
       nama_lengkap: fullName,
       username,
       email,
-      role: body.role !== undefined ? body.role : user.role,
+      role: nextRole,
       is_active: nextIsActive,
       password_hash: nextPasswordHash,
       refresh_token: nextRefreshToken,
     });
+
+    if (shouldRevokeSessions) {
+      await UserSession.destroy({ where: { user_id: id } });
+    }
 
     return res.json(envelope(true, 'Data staf berhasil diperbarui.', mapUserRow(user)));
   } catch (error) {
@@ -249,13 +285,28 @@ exports.deleteUser = async (req, res) => {
         { is_active: false, refresh_token: null },
         { where: { id } }
       );
+      await UserSession.destroy({ where: { user_id: id } });
       return res.json(
         envelope(true, 'Akun dinonaktifkan untuk menjaga integritas riwayat transaksi.')
       );
     }
 
-    await User.destroy({ where: { id } });
-    return res.json(envelope(true, 'Akun staf berhasil dihapus.'));
+    try {
+      await User.destroy({ where: { id } });
+      return res.json(envelope(true, 'Akun staf berhasil dihapus.'));
+    } catch (delError) {
+      if (delError.name === 'SequelizeForeignKeyConstraintError') {
+        await User.update(
+          { is_active: false, refresh_token: null },
+          { where: { id } }
+        );
+        await UserSession.destroy({ where: { user_id: id } });
+        return res.json(
+          envelope(true, 'Akun dinonaktifkan untuk menjaga integritas riwayat transaksi.')
+        );
+      }
+      throw delError;
+    }
   } catch (error) {
     console.error('[Users] Error in deleteUser:', error);
     return res.status(500).json(envelope(false, 'Gagal menghapus staf.'));

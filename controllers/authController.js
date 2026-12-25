@@ -2,8 +2,13 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Op, fn, col, where } = require('sequelize');
-const { sequelize, User } = require('../models');
-const { EMAIL_PATTERN, parsePositiveInt } = require('../utils/validators');
+const { sequelize, User, UserSession } = require('../models');
+const {
+  EMAIL_PATTERN,
+  MAX_LENGTHS,
+  parsePositiveInt,
+  validateUsername,
+} = require('../utils/validators');
 
 const getAccessSecret = () => (process.env.JWT_ACCESS_SECRET || '').trim();
 const getRefreshSecret = () => (process.env.JWT_REFRESH_SECRET || '').trim();
@@ -23,6 +28,17 @@ const REFRESH_EXPIRES_IN = (
 if (!getAccessSecret() || !getRefreshSecret()) {
   console.warn('[Auth] PERINGATAN: JWT_ACCESS_SECRET dan/atau JWT_REFRESH_SECRET belum diatur di environment.');
 }
+
+const hashToken = (token) =>
+  crypto.createHash('sha256').update(String(token)).digest('hex');
+
+const getRefreshExpiryDate = (refreshToken) => {
+  const decoded = jwt.decode(refreshToken);
+  if (decoded && typeof decoded.exp === 'number') {
+    return new Date(decoded.exp * 1000);
+  }
+  return new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+};
 
 const generateTokens = (user) => {
   const accessSecret = getAccessSecret();
@@ -86,7 +102,18 @@ exports.register = async (req, res) => {
     });
   }
 
-  if (!EMAIL_PATTERN.test(cleanEmail)) {
+  if (cleanName.length > MAX_LENGTHS.nama_lengkap) {
+    return res.status(400).json({
+      message: `Nama lengkap maksimal ${MAX_LENGTHS.nama_lengkap} karakter.`,
+    });
+  }
+
+  const usernameError = validateUsername(username);
+  if (usernameError) {
+    return res.status(400).json({ message: usernameError });
+  }
+
+  if (cleanEmail.length > MAX_LENGTHS.email || !EMAIL_PATTERN.test(cleanEmail)) {
     return res.status(400).json({ message: 'Format email tidak valid.' });
   }
 
@@ -123,7 +150,6 @@ exports.register = async (req, res) => {
     const passwordHash = await bcrypt.hash(password, salt);
 
     // Registrasi publik selalu diberi role KASIR untuk mencegah privilege escalation (SEC-01).
-    // Akun OWNER hanya dibuat melalui seeder database atau endpoint manajemen user oleh OWNER.
     const userRole = 'KASIR';
 
     const newUser = await User.create(
@@ -139,7 +165,17 @@ exports.register = async (req, res) => {
     );
 
     const { accessToken, refreshToken } = generateTokens(newUser);
-    await newUser.update({ refresh_token: refreshToken }, { transaction: t });
+    const tokenHash = hashToken(refreshToken);
+    const expiresAt = getRefreshExpiryDate(refreshToken);
+
+    await UserSession.create(
+      {
+        user_id: newUser.id,
+        token_hash: tokenHash,
+        expires_at: expiresAt,
+      },
+      { transaction: t }
+    );
 
     await t.commit();
 
@@ -171,7 +207,7 @@ exports.register = async (req, res) => {
 exports.login = async (req, res) => {
   try {
     const body = req.body || {};
-    const rawIdentifier = body.email ?? body.identifier ?? body.username;
+    const rawIdentifier = body.email !== undefined ? body.email : (body.identifier ?? body.username);
     const identifier = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : '';
     const { password } = body;
 
@@ -203,6 +239,12 @@ exports.login = async (req, res) => {
       });
     }
 
+    if (user.is_active === false) {
+      return res.status(403).json({
+        message: 'Akun Anda telah dinonaktifkan oleh Owner.',
+      });
+    }
+
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
     if (!isPasswordValid) {
       return res.status(401).json({
@@ -210,14 +252,21 @@ exports.login = async (req, res) => {
       });
     }
 
-    if (user.is_active === false) {
-      return res.status(403).json({
-        message: 'Akun Anda telah dinonaktifkan oleh Owner.',
-      });
-    }
-
     const { accessToken, refreshToken } = generateTokens(user);
-    await user.update({ refresh_token: refreshToken });
+    const tokenHash = hashToken(refreshToken);
+    const expiresAt = getRefreshExpiryDate(refreshToken);
+
+    await UserSession.destroy({
+      where: {
+        user_id: user.id,
+        expires_at: { [Op.lte]: new Date() },
+      },
+    });
+    await UserSession.create({
+      user_id: user.id,
+      token_hash: tokenHash,
+      expires_at: expiresAt,
+    });
 
     return res.json({
       access_token: accessToken,
@@ -234,8 +283,9 @@ exports.login = async (req, res) => {
 
 exports.refreshToken = async (req, res) => {
   try {
-    const { refresh_token } = req.body || {};
-    if (!refresh_token || typeof refresh_token !== 'string') {
+    const rawToken = req.body?.refresh_token;
+    const refresh_token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!refresh_token) {
       return res.status(401).json({
         success: false,
         message: 'Refresh token wajib disertakan.',
@@ -270,7 +320,9 @@ exports.refreshToken = async (req, res) => {
       });
     }
 
-    const user = await User.findByPk(userId);
+    const user = await User.findByPk(userId, {
+      attributes: ['id', 'nama_lengkap', 'username', 'email', 'role', 'is_active'],
+    });
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -285,15 +337,32 @@ exports.refreshToken = async (req, res) => {
       });
     }
 
-    if (!user.refresh_token || user.refresh_token !== refresh_token) {
+    const oldHash = hashToken(refresh_token);
+    const { accessToken, refreshToken: newRefreshToken } = generateTokens(user);
+    const newHash = hashToken(newRefreshToken);
+    const newExpiresAt = getRefreshExpiryDate(newRefreshToken);
+
+    // Rotasi atomik: hanya berhasil jika sesi lama dengan hash tersebut masih ada dan belum expired
+    const [rotatedCount] = await UserSession.update(
+      {
+        token_hash: newHash,
+        expires_at: newExpiresAt,
+      },
+      {
+        where: {
+          user_id: user.id,
+          token_hash: oldHash,
+          expires_at: { [Op.gt]: new Date() },
+        },
+      }
+    );
+
+    if (rotatedCount === 0) {
       return res.status(401).json({
         success: false,
         message: 'Sesi refresh token telah kedaluwarsa atau dicabut.',
       });
     }
-
-    const { accessToken, refreshToken: newRefreshToken } = generateTokens(user);
-    await user.update({ refresh_token: newRefreshToken });
 
     return res.json({
       success: true,
@@ -314,16 +383,28 @@ exports.refreshToken = async (req, res) => {
 
 exports.logout = async (req, res) => {
   try {
-    if (req.user && req.user.id) {
-      await User.update(
-        { refresh_token: null },
-        { where: { id: req.user.id } }
-      );
-    } else if (req.body && typeof req.body.refresh_token === 'string' && req.body.refresh_token) {
-      await User.update(
-        { refresh_token: null },
-        { where: { refresh_token: req.body.refresh_token } }
-      );
+    const rawRefresh = req.body?.refresh_token;
+    const refreshToken = typeof rawRefresh === 'string' ? rawRefresh.trim() : '';
+
+    if (refreshToken) {
+      await UserSession.destroy({
+        where: { token_hash: hashToken(refreshToken) },
+      });
+    } else {
+      const authHeader = req.headers['authorization'];
+      const accessSecret = getAccessSecret();
+      if (authHeader && authHeader.startsWith('Bearer ') && accessSecret) {
+        try {
+          const decoded = jwt.verify(authHeader.split(' ')[1], accessSecret);
+          const userId = parsePositiveInt(decoded?.id);
+          if (userId) {
+            await UserSession.destroy({ where: { user_id: userId } });
+            await User.update({ refresh_token: null }, { where: { id: userId } });
+          }
+        } catch (_) {
+          // Abaikan token kadaluarsa/invalid saat logout agar tetap idempoten
+        }
+      }
     }
 
     return res.status(200).json({
@@ -336,5 +417,68 @@ exports.logout = async (req, res) => {
       success: false,
       message: 'Gagal melakukan logout.',
     });
+  }
+};
+
+exports.getMe = async (req, res) => {
+  return res.json({
+    success: true,
+    message: 'Profil pengguna berhasil dimuat.',
+    data: {
+      id: req.user.id,
+      name: req.user.nama_lengkap,
+      nama_lengkap: req.user.nama_lengkap,
+      username: req.user.username,
+      email: req.user.email,
+      role: req.user.role,
+      is_active: true,
+    },
+  });
+};
+
+exports.changePassword = async (req, res) => {
+  try {
+    const userId = parsePositiveInt(req.user?.id);
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Sesi pengguna tidak valid.' });
+    }
+
+    const body = req.body || {};
+    const currentPassword = body.current_password ?? body.old_password;
+    const newPassword = body.new_password ?? body.password;
+
+    if (typeof currentPassword !== 'string' || !currentPassword) {
+      return res.status(400).json({ success: false, message: 'Password lama wajib diisi.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6) {
+      return res.status(400).json({ success: false, message: 'Password baru minimal 6 karakter.' });
+    }
+
+    const user = await User.findByPk(userId, {
+      attributes: ['id', 'password_hash'],
+    });
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan.' });
+    }
+
+    const isValid = await bcrypt.compare(currentPassword, user.password_hash);
+    if (!isValid) {
+      return res.status(400).json({ success: false, message: 'Password lama tidak sesuai.' });
+    }
+
+    const newHash = await bcrypt.hash(newPassword, 10);
+    await User.update(
+      { password_hash: newHash, refresh_token: null },
+      { where: { id: userId } }
+    );
+    await UserSession.destroy({ where: { user_id: userId } });
+
+    return res.json({
+      success: true,
+      message: 'Password berhasil diperbarui. Silakan login kembali di perangkat lain.',
+    });
+  } catch (error) {
+    console.error('Error in changePassword:', error);
+    return res.status(500).json({ success: false, message: 'Gagal memperbarui password.' });
   }
 };
