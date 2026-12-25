@@ -1,6 +1,6 @@
 const { Op, fn, col } = require('sequelize');
 const { Category, ProductVariant } = require('../models');
-const { parsePositiveInt } = require('../utils/validators');
+const { MAX_LENGTHS, parsePositiveInt, parsePagination } = require('../utils/validators');
 
 const mapCategory = (row, includeTotal = false) => {
   const item = {
@@ -16,6 +16,11 @@ const mapCategory = (row, includeTotal = false) => {
 
 exports.getCategories = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query, 50, 100);
+    if (pagination.error) {
+      return res.status(400).json({ message: pagination.error });
+    }
+
     const rawSearch = req.query.q !== undefined ? req.query.q : req.query.search;
     const searchQuery =
       typeof rawSearch === 'string' && rawSearch.trim() ? `%${rawSearch.trim()}%` : null;
@@ -24,7 +29,14 @@ exports.getCategories = async (req, res) => {
       ? { nama_kategori: { [Op.iLike]: searchQuery } }
       : undefined;
 
-    const rows = await Category.findAll({
+    if (pagination.enabled) {
+      const total = await Category.count({ where: whereClause });
+      res.setHeader('X-Total-Count', String(total));
+      res.setHeader('X-Page', String(pagination.page));
+      res.setHeader('X-Limit', String(pagination.limit));
+    }
+
+    const queryOptions = {
       attributes: [
         'id',
         'nama_kategori',
@@ -44,7 +56,15 @@ exports.getCategories = async (req, res) => {
       group: ['Category.id'],
       order: [['id', 'ASC']],
       raw: true,
-    });
+      subQuery: false,
+    };
+
+    if (pagination.enabled) {
+      queryOptions.limit = pagination.limit;
+      queryOptions.offset = pagination.offset;
+    }
+
+    const rows = await Category.findAll(queryOptions);
 
     return res.json(rows.map((row) => mapCategory(row, true)));
   } catch (error) {
@@ -60,11 +80,17 @@ exports.createCategory = async (req, res) => {
       return res.status(400).json({ message: 'Nama kategori wajib diisi.' });
     }
 
+    const cleanName = name.trim();
+    if (cleanName.length > MAX_LENGTHS.nama_kategori) {
+      return res.status(400).json({
+        message: `Nama kategori maksimal ${MAX_LENGTHS.nama_kategori} karakter.`,
+      });
+    }
+
     if (description !== undefined && description !== null && typeof description !== 'string') {
       return res.status(400).json({ message: 'Deskripsi kategori harus berupa teks.' });
     }
 
-    const cleanName = name.trim();
     const cleanDescription = typeof description === 'string' ? description.trim() || null : null;
 
     const created = await Category.create({
@@ -96,7 +122,13 @@ exports.updateCategory = async (req, res) => {
       if (typeof body.name !== 'string' || !body.name.trim()) {
         return res.status(400).json({ message: 'Nama kategori tidak boleh kosong.' });
       }
-      updates.nama_kategori = body.name.trim();
+      const trimmed = body.name.trim();
+      if (trimmed.length > MAX_LENGTHS.nama_kategori) {
+        return res.status(400).json({
+          message: `Nama kategori maksimal ${MAX_LENGTHS.nama_kategori} karakter.`,
+        });
+      }
+      updates.nama_kategori = trimmed;
     }
 
     if (Object.prototype.hasOwnProperty.call(body, 'description')) {
@@ -132,12 +164,19 @@ exports.deleteCategory = async (req, res) => {
       return res.status(400).json({ message: 'ID kategori tidak valid.' });
     }
 
-    const productCount = await ProductVariant.count({
-      where: { category_id: id },
-    });
-    if (productCount > 0) {
+    const [activeCount, archivedCount] = await Promise.all([
+      ProductVariant.count({ where: { category_id: id, is_active: true } }),
+      ProductVariant.count({ where: { category_id: id, is_active: false } }),
+    ]);
+
+    if (activeCount > 0) {
       return res.status(409).json({
-        message: 'Tidak dapat menghapus kategori yang masih memiliki produk.',
+        message: 'Tidak dapat menghapus kategori yang masih memiliki produk aktif.',
+      });
+    }
+    if (archivedCount > 0) {
+      return res.status(409).json({
+        message: 'Tidak dapat menghapus kategori karena masih terikat dengan produk arsip pada riwayat transaksi lama.',
       });
     }
 
@@ -150,7 +189,7 @@ exports.deleteCategory = async (req, res) => {
   } catch (error) {
     if (error.name === 'SequelizeForeignKeyConstraintError') {
       return res.status(409).json({
-        message: 'Tidak dapat menghapus kategori yang masih memiliki produk.',
+        message: 'Tidak dapat menghapus kategori yang masih memiliki produk atau riwayat transaksi.',
       });
     }
     console.error('[Categories] Error in deleteCategory:', error);

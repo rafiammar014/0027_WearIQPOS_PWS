@@ -1,10 +1,19 @@
-const { Op, col, where } = require('sequelize');
+const crypto = require('crypto');
+const { Op, col, fn, where } = require('sequelize');
 const { sequelize, ProductVariant, TransactionItem } = require('../models');
 const {
+  getSupabaseClient,
+  getStorageBucket,
+  extractStoragePath,
+} = require('../config/supabase');
+const { detectImageFormat } = require('../middleware/uploadMiddleware');
+const {
   VALID_SIZES,
+  MAX_LENGTHS,
   parsePositiveInt,
   parseNonNegativeInt,
   parseNonNegativeNumber,
+  parsePagination,
 } = require('../utils/validators');
 
 const mapProductRow = (row, includeCost = true) => {
@@ -19,6 +28,7 @@ const mapProductRow = (row, includeCost = true) => {
     stock: parseInt(row.stok, 10),
     image_url: row.local_image_uri || null,
     min_stock: parseInt(row.batas_stok_min, 10),
+    is_active: row.is_active !== false,
   };
   if (includeCost) {
     item.cost_price = parseFloat(row.harga_modal);
@@ -28,8 +38,16 @@ const mapProductRow = (row, includeCost = true) => {
 
 exports.getProductVariants = async (req, res) => {
   try {
-    const { q, search, category_id, ukuran, size, low_stock } = req.query;
-    const conditions = { is_active: true };
+    const pagination = parsePagination(req.query, 50, 100);
+    if (pagination.error) {
+      return res.status(400).json({ message: pagination.error });
+    }
+
+    const { q, search, category_id, ukuran, size, low_stock, include_inactive } = req.query;
+    const isOwner = req.user?.role?.toUpperCase() === 'OWNER';
+    const showInactive = isOwner && include_inactive === 'true';
+
+    const conditions = showInactive ? {} : { is_active: true };
 
     const rawSearch = q !== undefined ? q : search;
     if (typeof rawSearch === 'string' && rawSearch.trim()) {
@@ -52,23 +70,59 @@ exports.getProductVariants = async (req, res) => {
 
     const filterSize = ukuran !== undefined ? ukuran : size;
     if (typeof filterSize === 'string' && filterSize.trim()) {
-      conditions.ukuran = filterSize.trim().toUpperCase();
+      conditions[Op.and] = conditions[Op.and] || [];
+      conditions[Op.and].push(where(fn('UPPER', col('ukuran')), filterSize.trim().toUpperCase()));
     }
 
     if (low_stock === 'true') {
-      conditions[Op.and] = [where(col('stok'), { [Op.lte]: col('batas_stok_min') })];
+      conditions[Op.and] = conditions[Op.and] || [];
+      conditions[Op.and].push(where(col('stok'), { [Op.lte]: col('batas_stok_min') }));
     }
 
-    const isOwner = req.user?.role?.toUpperCase() === 'OWNER';
-    const rows = await ProductVariant.findAll({
+    const queryOptions = {
       where: conditions,
       order: [['id', 'ASC']],
-    });
+    };
+
+    let rows;
+    if (pagination.enabled) {
+      const result = await ProductVariant.findAndCountAll({
+        ...queryOptions,
+        limit: pagination.limit,
+        offset: pagination.offset,
+      });
+      res.setHeader('X-Total-Count', String(result.count));
+      res.setHeader('X-Page', String(pagination.page));
+      res.setHeader('X-Limit', String(pagination.limit));
+      rows = result.rows;
+    } else {
+      rows = await ProductVariant.findAll(queryOptions);
+    }
 
     return res.json(rows.map((row) => mapProductRow(row, isOwner)));
   } catch (error) {
     console.error('[Products] Error in getProductVariants:', error);
     return res.status(500).json({ message: 'Gagal memuat varian produk.' });
+  }
+};
+
+exports.getProductVariantById = async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: 'ID varian produk tidak valid.' });
+    }
+
+    const isOwner = req.user?.role?.toUpperCase() === 'OWNER';
+    const variant = await ProductVariant.findByPk(id);
+    if (!variant || (!isOwner && variant.is_active === false)) {
+      return res.status(404).json({ message: 'Varian produk tidak ditemukan.' });
+    }
+
+    return res.json(mapProductRow(variant, isOwner));
+  } catch (error) {
+    console.error('[Products] Error in getProductVariantById:', error);
+    return res.status(500).json({ message: 'Gagal memuat detail produk.' });
   }
 };
 
@@ -110,6 +164,16 @@ exports.createProductVariant = async (req, res) => {
       });
     }
 
+    if (cleanSku.length > MAX_LENGTHS.kode_sku) {
+      return res.status(400).json({ message: `Kode SKU maksimal ${MAX_LENGTHS.kode_sku} karakter.` });
+    }
+    if (cleanName.length > MAX_LENGTHS.nama_produk) {
+      return res.status(400).json({ message: `Nama produk maksimal ${MAX_LENGTHS.nama_produk} karakter.` });
+    }
+    if (cleanColor.length > MAX_LENGTHS.warna) {
+      return res.status(400).json({ message: `Warna maksimal ${MAX_LENGTHS.warna} karakter.` });
+    }
+
     if (!VALID_SIZES.includes(cleanSize)) {
       return res.status(400).json({ message: 'Ukuran hanya boleh XS, S, M, L, XL, atau XXL.' });
     }
@@ -146,11 +210,16 @@ exports.createProductVariant = async (req, res) => {
     }
 
     const existingSku = await ProductVariant.findOne({
-      attributes: ['id'],
-      where: { kode_sku: cleanSku },
+      attributes: ['id', 'is_active'],
+      where: where(fn('LOWER', col('kode_sku')), cleanSku.toLowerCase()),
     });
     if (existingSku) {
-      return res.status(409).json({ message: `Kode SKU "${cleanSku}" sudah digunakan.` });
+      const archivedHint = existingSku.is_active === false
+        ? ' (terpakai oleh produk arsip; aktifkan kembali produk tersebut jika ingin menggunakannya)'
+        : '';
+      return res.status(409).json({
+        message: `Kode SKU "${cleanSku}" sudah digunakan${archivedHint}.`,
+      });
     }
 
     const created = await ProductVariant.create({
@@ -190,6 +259,7 @@ exports.updateProductVariant = async (req, res) => {
     const body = req.body || {};
     const {
       category_id,
+      product_id,
       sku,
       name,
       size,
@@ -199,12 +269,14 @@ exports.updateProductVariant = async (req, res) => {
       stock,
       min_stock,
       image_url,
+      is_active,
     } = body;
 
     const updates = {};
 
-    if (category_id !== undefined && category_id !== null && category_id !== '') {
-      const nextCategoryId = parsePositiveInt(category_id);
+    const rawCatId = category_id !== undefined ? category_id : product_id;
+    if (rawCatId !== undefined && rawCatId !== null && rawCatId !== '') {
+      const nextCategoryId = parsePositiveInt(rawCatId);
       if (!nextCategoryId) {
         return res.status(400).json({ message: 'ID kategori tidak valid.' });
       }
@@ -215,14 +287,22 @@ exports.updateProductVariant = async (req, res) => {
       if (typeof sku !== 'string' || !sku.trim()) {
         return res.status(400).json({ message: 'Kode SKU tidak boleh kosong.' });
       }
-      updates.kode_sku = sku.trim();
+      const nextSku = sku.trim();
+      if (nextSku.length > MAX_LENGTHS.kode_sku) {
+        return res.status(400).json({ message: `Kode SKU maksimal ${MAX_LENGTHS.kode_sku} karakter.` });
+      }
+      updates.kode_sku = nextSku;
     }
 
     if (name !== undefined && name !== null) {
       if (typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ message: 'Nama produk tidak boleh kosong.' });
       }
-      updates.nama_produk = name.trim();
+      const nextName = name.trim();
+      if (nextName.length > MAX_LENGTHS.nama_produk) {
+        return res.status(400).json({ message: `Nama produk maksimal ${MAX_LENGTHS.nama_produk} karakter.` });
+      }
+      updates.nama_produk = nextName;
     }
 
     if (size !== undefined && size !== null) {
@@ -240,7 +320,11 @@ exports.updateProductVariant = async (req, res) => {
       if (typeof color !== 'string' || !color.trim()) {
         return res.status(400).json({ message: 'Warna tidak boleh kosong.' });
       }
-      updates.warna = color.trim();
+      const nextColor = color.trim();
+      if (nextColor.length > MAX_LENGTHS.warna) {
+        return res.status(400).json({ message: `Warna maksimal ${MAX_LENGTHS.warna} karakter.` });
+      }
+      updates.warna = nextColor;
     }
 
     if (price !== undefined && price !== null) {
@@ -275,18 +359,24 @@ exports.updateProductVariant = async (req, res) => {
       updates.batas_stok_min = nextMinStock;
     }
 
-    if (Object.prototype.hasOwnProperty.call(body, 'image_url') && image_url !== undefined) {
-      if (image_url !== null && typeof image_url !== 'string') {
-        return res.status(400).json({ message: 'URL gambar harus berupa teks.' });
+    if (is_active !== undefined) {
+      if (typeof is_active !== 'boolean') {
+        return res.status(400).json({ message: 'Status aktif produk harus berupa boolean.' });
       }
-      if (image_url !== null) {
-        updates.local_image_uri = image_url.trim() || null;
-      }
+      updates.is_active = is_active;
     }
 
-    const variant = await ProductVariant.findOne({
-      where: { id, is_active: true },
-    });
+    if (Object.prototype.hasOwnProperty.call(body, 'image_url') && image_url !== undefined) {
+      if (image_url !== null && typeof image_url !== 'string') {
+        return res.status(400).json({ message: 'URL gambar produk harus berupa teks atau null.' });
+      }
+      updates.local_image_uri =
+        typeof image_url === 'string' && image_url.trim() ? image_url.trim() : null;
+    }
+
+    // Jika ingin mengaktifkan kembali produk arsip (is_active: true), izinkan update baris nonaktif
+    const lookupWhere = updates.is_active === true ? { id } : { id, is_active: true };
+    const variant = await ProductVariant.findOne({ where: lookupWhere });
 
     if (!variant) {
       return res.status(404).json({ message: 'Varian produk tidak ditemukan atau sudah diarsipkan.' });
@@ -351,6 +441,10 @@ exports.restockProductVariant = async (req, res) => {
         // ignore rollback error
       }
     }
+    const pgCode = error?.original?.code || error?.parent?.code || error?.code;
+    if (pgCode === '22003') {
+      return res.status(400).json({ message: 'Jumlah stok melebihi batas kapasitas maksimum.' });
+    }
     console.error('[Products] Error in restockProductVariant:', error);
     return res.status(500).json({ message: 'Gagal melakukan restock.' });
   }
@@ -363,28 +457,157 @@ exports.deleteProductVariant = async (req, res) => {
       return res.status(400).json({ message: 'ID varian produk tidak valid.' });
     }
 
+    const existing = await ProductVariant.findByPk(id, {
+      attributes: ['id', 'is_active'],
+    });
+    if (!existing || existing.is_active === false) {
+      return res.status(404).json({ message: 'Produk tidak ditemukan atau sudah diarsipkan.' });
+    }
+
     const txRefCount = await TransactionItem.count({
       where: { variant_id: id },
     });
 
     if (txRefCount > 0) {
-      const [updatedCount] = await ProductVariant.update(
-        { is_active: false },
-        { where: { id } }
-      );
-      if (updatedCount === 0) {
-        return res.status(404).json({ message: 'Produk tidak ditemukan.' });
-      }
+      await ProductVariant.update({ is_active: false }, { where: { id } });
       return res.json({ message: 'Produk berhasil diarsipkan/dihapus dari katalog.' });
     }
 
-    const deletedCount = await ProductVariant.destroy({ where: { id } });
-    if (deletedCount === 0) {
-      return res.status(404).json({ message: 'Produk tidak ditemukan.' });
+    try {
+      await ProductVariant.destroy({ where: { id } });
+      return res.json({ message: 'Produk berhasil dihapus.' });
+    } catch (delError) {
+      if (delError.name === 'SequelizeForeignKeyConstraintError') {
+        await ProductVariant.update({ is_active: false }, { where: { id } });
+        return res.json({ message: 'Produk berhasil diarsipkan/dihapus dari katalog.' });
+      }
+      throw delError;
     }
-    return res.json({ message: 'Produk berhasil dihapus.' });
   } catch (error) {
     console.error('[Products] Error in deleteProductVariant:', error);
     return res.status(500).json({ message: 'Gagal menghapus produk.' });
+  }
+};
+
+exports.uploadProductImage = async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: 'ID varian produk tidak valid.' });
+    }
+
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({
+        message: 'File gambar wajib diunggah menggunakan field "image".',
+      });
+    }
+
+    const detected = detectImageFormat(req.file.buffer);
+    if (!detected) {
+      return res.status(400).json({
+        message: 'Isi file bukan gambar JPEG, PNG, atau WebP yang valid.',
+      });
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return res.status(503).json({
+        message: 'Layanan penyimpanan gambar sedang tidak tersedia.',
+      });
+    }
+
+    const variant = await ProductVariant.findOne({
+      where: { id, is_active: true },
+    });
+    if (!variant) {
+      return res.status(404).json({
+        message: 'Produk tidak ditemukan atau sudah diarsipkan.',
+      });
+    }
+
+    const bucket = getStorageBucket();
+    const storagePath = `products/${variant.id}-${Date.now()}-${crypto.randomUUID()}.${detected.ext}`;
+    const storage = supabase.storage.from(bucket);
+
+    const { error: uploadError } = await storage.upload(storagePath, req.file.buffer, {
+      contentType: detected.mime,
+      upsert: false,
+    });
+
+    if (uploadError) {
+      console.error('[Products] Supabase upload failed:', uploadError.message || uploadError.name);
+      return res.status(502).json({
+        message: 'Gagal mengunggah gambar produk ke penyimpanan.',
+      });
+    }
+
+    const { data: urlData } = storage.getPublicUrl(storagePath);
+    const publicUrl = urlData?.publicUrl || null;
+    if (!publicUrl) {
+      return res.status(502).json({
+        message: 'Gagal mendapatkan URL publik gambar produk.',
+      });
+    }
+
+    const previousUrl = variant.local_image_uri;
+    await variant.update({ local_image_uri: publicUrl });
+
+    // Cleanup gambar lama secara best-effort (jangan menggagalkan respons utama)
+    const oldPath = extractStoragePath(previousUrl, bucket);
+    if (oldPath && oldPath !== storagePath) {
+      try {
+        await storage.remove([oldPath]);
+      } catch (cleanupErr) {
+        console.warn('[Products] Gagal menghapus gambar lama:', cleanupErr.message);
+      }
+    }
+
+    return res.status(200).json(mapProductRow(variant, true));
+  } catch (error) {
+    console.error('[Products] Error in uploadProductImage:', error);
+    return res.status(500).json({ message: 'Gagal mengunggah gambar produk.' });
+  }
+};
+
+exports.deleteProductImage = async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: 'ID varian produk tidak valid.' });
+    }
+
+    const variant = await ProductVariant.findOne({
+      where: { id, is_active: true },
+    });
+    if (!variant) {
+      return res.status(404).json({
+        message: 'Produk tidak ditemukan atau sudah diarsipkan.',
+      });
+    }
+
+    const previousUrl = variant.local_image_uri;
+    const bucket = getStorageBucket();
+    const oldPath = extractStoragePath(previousUrl, bucket);
+
+    if (oldPath) {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        try {
+          await supabase.storage.from(bucket).remove([oldPath]);
+        } catch (cleanupErr) {
+          console.warn('[Products] Gagal menghapus file gambar di Storage:', cleanupErr.message);
+        }
+      }
+    }
+
+    await variant.update({ local_image_uri: null });
+
+    return res.status(200).json({
+      message: 'Gambar produk berhasil dihapus.',
+      image_url: null,
+    });
+  } catch (error) {
+    console.error('[Products] Error in deleteProductImage:', error);
+    return res.status(500).json({ message: 'Gagal menghapus gambar produk.' });
   }
 };

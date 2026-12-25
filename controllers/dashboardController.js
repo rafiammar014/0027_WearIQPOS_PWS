@@ -1,54 +1,76 @@
-const { Op, col, where } = require('sequelize');
-const { sequelize, ProductVariant, Transaction, User } = require('../models');
+const { Op } = require('sequelize');
+const { sequelize, Transaction, User } = require('../models');
+const {
+  wibDateString,
+  wibDayStartUtc,
+  addDaysToDateStr,
+} = require('../utils/validators');
 
 exports.getDashboardSummary = async (req, res) => {
   try {
-    // 1. Omzet & jumlah transaksi hari ini (WIB / Asia/Jakarta)
-    const [todayRows] = await sequelize.query(
-      `SELECT
-         COALESCE(SUM(total_harga), 0) AS today_revenue,
-         COUNT(*)::int AS today_tx_count
-       FROM transactions
-       WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date`
-    );
-    const todayRevenue = parseFloat(todayRows[0]?.today_revenue || 0);
-    const todayTxCount = Number(todayRows[0]?.today_tx_count || 0);
+    const todayWib = wibDateString(new Date());
+    const yesterdayWib = addDaysToDateStr(todayWib, -1);
+    const tomorrowWib = addDaysToDateStr(todayWib, 1);
 
-    // 2. Total varian aktif
-    const totalVariants = await ProductVariant.count({
-      where: { is_active: true },
-    });
+    const yesterdayStart = wibDayStartUtc(yesterdayWib).toISOString();
+    const todayStart = wibDayStartUtc(todayWib).toISOString();
+    const tomorrowStart = wibDayStartUtc(tomorrowWib).toISOString();
 
-    // 3. Jumlah stok kritis (stok <= batas_stok_min)
-    const criticalStockCount = await ProductVariant.count({
-      where: {
-        is_active: true,
-        [Op.and]: [where(col('stok'), { [Op.lte]: col('batas_stok_min') })],
-      },
-    });
-
-    // 4. 3 transaksi terakhir
-    const recentTxRows = await Transaction.findAll({
-      attributes: [
-        'id',
-        'kode_invoice',
-        'nama_pelanggan',
-        'total_item',
-        'total_harga',
-        'metode_pembayaran',
-        'created_at',
-      ],
-      include: [
+    const [revenueRes, variantRes, recentTxRows] = await Promise.all([
+      sequelize.query(
+        `SELECT
+           COALESCE(SUM(total_harga) FILTER (WHERE created_at >= :todayStart AND created_at < :tomorrowStart), 0) AS today_revenue,
+           COUNT(*) FILTER (WHERE created_at >= :todayStart AND created_at < :tomorrowStart)::int AS today_tx_count,
+           COALESCE(SUM(total_harga) FILTER (WHERE created_at >= :yesterdayStart AND created_at < :todayStart), 0) AS yesterday_revenue
+         FROM transactions
+         WHERE created_at >= :yesterdayStart AND created_at < :tomorrowStart
+           AND COALESCE(status, 'PAID') <> 'VOID'`,
         {
-          model: User,
-          as: 'user',
-          attributes: ['nama_lengkap'],
-          required: true,
+          replacements: { yesterdayStart, todayStart, tomorrowStart },
+        }
+      ),
+      sequelize.query(
+        `SELECT
+           COUNT(*)::int AS total_variants,
+           COUNT(*) FILTER (WHERE stok <= batas_stok_min)::int AS critical_stock_count
+         FROM product_variants
+         WHERE COALESCE(is_active, TRUE) = TRUE`
+      ),
+      Transaction.findAll({
+        attributes: [
+          'id',
+          'kode_invoice',
+          'nama_pelanggan',
+          'total_item',
+          'total_harga',
+          'metode_pembayaran',
+          'created_at',
+        ],
+        where: {
+          status: { [Op.ne]: 'VOID' },
         },
-      ],
-      order: [['created_at', 'DESC']],
-      limit: 3,
-    });
+        include: [
+          {
+            model: User,
+            as: 'user',
+            attributes: ['nama_lengkap'],
+            required: true,
+          },
+        ],
+        order: [['created_at', 'DESC']],
+        limit: 3,
+      }),
+    ]);
+
+    const revRows = revenueRes[0] || [];
+    const varRows = variantRes[0] || [];
+
+    const todayRevenue = parseFloat(revRows[0]?.today_revenue || 0);
+    const todayTxCount = Number(revRows[0]?.today_tx_count || 0);
+    const yesterdayRevenue = parseFloat(revRows[0]?.yesterday_revenue || 0);
+
+    const totalVariants = Number(varRows[0]?.total_variants || 0);
+    const criticalStockCount = Number(varRows[0]?.critical_stock_count || 0);
 
     const recentTransactions = recentTxRows.map((row) => ({
       id: row.id.toString(),
@@ -61,13 +83,6 @@ exports.getDashboardSummary = async (req, res) => {
       created_at: row.created_at,
     }));
 
-    // 5. Omzet kemarin WIB (untuk persentase tren)
-    const [yesterdayRows] = await sequelize.query(
-      `SELECT COALESCE(SUM(total_harga), 0) AS yesterday_revenue
-       FROM transactions
-       WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date - 1)`
-    );
-    const yesterdayRevenue = parseFloat(yesterdayRows[0]?.yesterday_revenue || 0);
     let trendPercent = 0;
     if (yesterdayRevenue > 0) {
       trendPercent = ((todayRevenue - yesterdayRevenue) / yesterdayRevenue) * 100;
