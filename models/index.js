@@ -1,6 +1,7 @@
 const { sequelize, Sequelize } = require('../config/db');
 
 const User = require('./user')(sequelize);
+const UserSession = require('./userSession')(sequelize);
 const Category = require('./category')(sequelize);
 const ProductVariant = require('./productVariant')(sequelize);
 const Transaction = require('./transaction')(sequelize);
@@ -8,6 +9,17 @@ const TransactionItem = require('./transactionItem')(sequelize);
 const AiInsightLog = require('./aiInsightLog')(sequelize);
 
 // Associations
+User.hasMany(UserSession, {
+  foreignKey: 'user_id',
+  as: 'sessions',
+  onDelete: 'CASCADE',
+});
+UserSession.belongsTo(User, {
+  foreignKey: 'user_id',
+  as: 'user',
+  onDelete: 'CASCADE',
+});
+
 User.hasMany(Transaction, {
   foreignKey: 'user_id',
   as: 'transactions',
@@ -67,6 +79,7 @@ module.exports = {
   sequelize,
   Sequelize,
   User,
+  UserSession,
   Category,
   ProductVariant,
   Transaction,

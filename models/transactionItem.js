@@ -25,6 +25,18 @@ module.exports = (sequelize) => {
           key: 'id',
         },
       },
+      nama_produk: {
+        type: DataTypes.STRING(150),
+        allowNull: true,
+      },
+      harga_modal: {
+        type: DataTypes.DECIMAL(12, 2),
+        allowNull: false,
+        defaultValue: 0,
+        validate: {
+          min: 0,
+        },
+      },
       qty: {
         type: DataTypes.INTEGER,
         allowNull: false,

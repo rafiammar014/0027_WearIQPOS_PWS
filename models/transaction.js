@@ -70,6 +70,26 @@ module.exports = (sequelize) => {
         type: DataTypes.TEXT,
         allowNull: true,
       },
+      status: {
+        type: DataTypes.STRING(20),
+        allowNull: false,
+        defaultValue: 'PAID',
+        validate: {
+          isIn: [['PAID', 'VOID']],
+        },
+      },
+      voided_at: {
+        type: DataTypes.DATE,
+        allowNull: true,
+      },
+      voided_by: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        references: {
+          model: 'users',
+          key: 'id',
+        },
+      },
     },
     {
       tableName: 'transactions',
@@ -80,6 +100,7 @@ module.exports = (sequelize) => {
       indexes: [
         { name: 'idx_transactions_created_at', fields: ['created_at'] },
         { name: 'idx_transactions_user_id', fields: ['user_id'] },
+        { name: 'idx_transactions_status', fields: ['status'] },
       ],
     }
   );
