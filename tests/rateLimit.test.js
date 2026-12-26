@@ -49,6 +49,7 @@ require.cache[modelsPath] = {
       update: async () => [1],
       destroy: async () => 1,
     },
+    IdempotencyKey: {},
     Category: {},
     ProductVariant: {},
     Transaction: {},

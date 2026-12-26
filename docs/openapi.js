@@ -353,7 +353,7 @@ const openApiSpec = {
     title: 'WearIQ POS REST API',
     version: '1.0.0',
     description:
-      'Dokumentasi resmi REST API Backend WearIQ POS (Node.js, Express 5, Sequelize ORM, Supabase PostgreSQL & Storage, Multi-Model AI). Seluruh endpoint terproteksi menggunakan Bearer JWT Access Token.',
+      'Dokumentasi resmi REST API Backend WearIQ POS (Node.js, Express 5, Sequelize ORM, Supabase PostgreSQL & Storage, Multi-Model AI). Seluruh endpoint tersedia pada prefix `/api` dan `/api/v1`. Batas ukuran request JSON maksimal 1 MB (`413`).',
   },
   servers: [
     {
@@ -646,6 +646,18 @@ const openApiSpec = {
       },
     },
     '/api/users/{id}': {
+      get: {
+        tags: ['Users'],
+        summary: 'Detail pengguna staf (khusus OWNER)',
+        security: [{ bearerAuth: [] }],
+        parameters: [idParam('ID pengguna')],
+        responses: {
+          200: { description: 'Detail pengguna tanpa field sensitif.' },
+          400: envelopeErrorResponse('ID pengguna tidak valid.'),
+          403: errorResponse('Khusus OWNER.'),
+          404: envelopeErrorResponse('Pengguna tidak ditemukan.'),
+        },
+      },
       put: {
         tags: ['Users'],
         summary: 'Perbarui data staf (khusus OWNER)',
@@ -740,6 +752,20 @@ const openApiSpec = {
       },
     },
     '/api/categories/{id}': {
+      get: {
+        tags: ['Categories'],
+        summary: 'Detail kategori beserta jumlah varian aktif',
+        security: [{ bearerAuth: [] }],
+        parameters: [idParam('ID kategori')],
+        responses: {
+          200: {
+            description: 'Detail kategori.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Category' } } },
+          },
+          400: errorResponse('ID kategori tidak valid.'),
+          404: errorResponse('Kategori tidak ditemukan.'),
+        },
+      },
       put: {
         tags: ['Categories'],
         summary: 'Perbarui kategori (mendukung update parsial, khusus OWNER)',
@@ -825,6 +851,7 @@ const openApiSpec = {
           { name: 'end_date', in: 'query', schema: { type: 'string', format: 'date' } },
           { name: 'cashier_id', in: 'query', schema: { type: 'integer', minimum: 1 } },
           { name: 'payment_method', in: 'query', schema: { type: 'string', enum: ['TUNAI', 'QRIS', 'DEBIT'] } },
+          { name: 'status', in: 'query', schema: { type: 'string', enum: ['PAID', 'VOID', 'ALL'] }, description: 'Filter status transaksi.' },
           { name: 'include_void', in: 'query', schema: { type: 'string', enum: ['true', 'false'] }, description: 'Jika true, sertakan transaksi berstatus VOID.' },
           ...paginationParams,
         ],
@@ -836,8 +863,11 @@ const openApiSpec = {
       post: {
         tags: ['Transactions'],
         summary: 'Buat transaksi kasir baru secara atomik',
-        description: 'Harga satuan, subtotal, total, kembalian, identitas kasir, dan nomor invoice (WIB) seluruhnya dihitung ulang di server.',
+        description: 'Harga satuan, subtotal, total, kembalian, identitas kasir, dan nomor invoice (WIB) seluruhnya dihitung ulang di server. Mendukung header opsional `Idempotency-Key` (1-128 karakter).',
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 1, maxLength: 128 }, description: 'Kunci idempoten opsional untuk mencegah transaksi ganda saat retry.' },
+        ],
         requestBody: {
           required: true,
           content: {
@@ -883,6 +913,7 @@ const openApiSpec = {
           { name: 'period', in: 'query', schema: { type: 'string', enum: ['ALL', 'TODAY', '7D', '30D'], default: 'ALL' } },
           { name: 'start_date', in: 'query', schema: { type: 'string', format: 'date' } },
           { name: 'end_date', in: 'query', schema: { type: 'string', format: 'date' } },
+          { name: 'include_void', in: 'query', schema: { type: 'string', enum: ['true', 'false'] }, description: 'Jika true, ikutkan baris VOID di daftar (tetap dikecualikan dari summary).' },
         ],
         responses: {
           200: { description: 'Data ekspor laporan penjualan (envelope success/message/data).' },
@@ -895,11 +926,13 @@ const openApiSpec = {
       get: {
         tags: ['Transactions'],
         summary: 'Detail transaksi beserta daftar item',
+        description: 'OWNER dapat melihat semua transaksi; KASIR hanya dapat melihat transaksi miliknya sendiri.',
         security: [{ bearerAuth: [] }],
         parameters: [idParam('ID transaksi')],
         responses: {
           200: { description: 'Detail transaksi.' },
           400: errorResponse('ID transaksi tidak valid.'),
+          403: errorResponse('KASIR tidak boleh melihat transaksi kasir lain.'),
           404: errorResponse('Transaksi tidak ditemukan.'),
         },
       },

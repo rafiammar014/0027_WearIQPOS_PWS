@@ -34,6 +34,8 @@ const state = {
   sessionCreate: async (d) => ({ id: 1, ...d }),
   sessionUpdate: async () => [1],
   sessionDestroy: async () => 1,
+  idemFindOne: async () => null,
+  idemCreate: async (d) => d,
   catFindAll: async () => [],
   catFindByPk: async () => null,
   catCreate: async (d) => ({ id: 1, ...d }),
@@ -107,6 +109,10 @@ require.cache[modelsPath] = {
       create: (...a) => state.sessionCreate(...a),
       update: (...a) => state.sessionUpdate(...a),
       destroy: (...a) => state.sessionDestroy(...a),
+    },
+    IdempotencyKey: {
+      findOne: (...a) => state.idemFindOne(...a),
+      create: (...a) => state.idemCreate(...a),
     },
     Category: {
       findAll: (...a) => state.catFindAll(...a),
@@ -247,6 +253,8 @@ beforeEach(() => {
   state.sessionCreate = async (d) => ({ id: 1, ...d });
   state.sessionUpdate = async () => [1];
   state.sessionDestroy = async () => 1;
+  state.idemFindOne = async () => null;
+  state.idemCreate = async (d) => d;
   state.catFindAll = async () => [];
   state.catFindByPk = async () => null;
   state.catCreate = async (d) => ({ id: 1, ...d });
@@ -591,6 +599,7 @@ describe('Products', () => {
     const rKasir = await req('GET', '/api/products', { headers: { Authorization: `Bearer ${KASIR_TOKEN}` } });
     assert.equal(rKasir.status, 200);
     assert.equal('cost_price' in rKasir.json[0], false);
+    assert.equal('is_active' in rKasir.json[0], false);
     assert.equal(typeof rKasir.json[0].price, 'number');
 
     const rOwner = await req('GET', '/api/products', { headers: { Authorization: `Bearer ${OWNER_TOKEN}` } });
@@ -993,5 +1002,67 @@ describe('Endpoint Baru & Pagination (Sinkronisasi PAM Terbaru)', () => {
       headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
     });
     assert.equal(bad.status, 400);
+  });
+
+  test('Prefix /api/v1, GET /users/:id, GET /categories/:id, dan Idempotency-Key', async () => {
+    const v1Me = await req('GET', '/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal(v1Me.status, 200);
+
+    const uDetail = await req('GET', '/api/v1/users/2', {
+      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal(uDetail.status, 200);
+    assert.equal(uDetail.json.data.role, 'KASIR');
+
+    state.catFindByPk = async () => ({ id: 1, nama_kategori: 'Kaos', deskripsi: '' });
+    state.prodCount = async () => 2;
+    const cDetail = await req('GET', '/api/v1/categories/1', {
+      headers: { Authorization: `Bearer ${KASIR_TOKEN}` },
+    });
+    assert.equal(cDetail.status, 200);
+    assert.equal(cDetail.json.total_produk, 2);
+
+    // Idempotency replay & conflict 409
+    let savedIdem = null;
+    state.prodFindByPk = async () => ({ id: 1, nama_produk: 'Kaos', harga_jual: '50000.00', stok: 10, is_active: true, decrement: async () => {} });
+    state.dbQuery = async (sql) => (sql.includes('max_seq') ? [[{ max_seq: 0 }]] : [[]]);
+    state.idemFindOne = async () => savedIdem;
+    state.idemCreate = async (d) => { savedIdem = d; return d; };
+
+    const first = await req('POST', '/api/v1/transactions', {
+      headers: { Authorization: `Bearer ${KASIR_TOKEN}`, 'Idempotency-Key': 'idem-key-123' },
+      body: { payment_method: 'QRIS', items: [{ variant_id: 1, quantity: 1 }] },
+    });
+    assert.equal(first.status, 201);
+
+    const replay = await req('POST', '/api/v1/transactions', {
+      headers: { Authorization: `Bearer ${KASIR_TOKEN}`, 'Idempotency-Key': 'idem-key-123' },
+      body: { payment_method: 'QRIS', items: [{ variant_id: 1, quantity: 1 }] },
+    });
+    assert.equal(replay.status, 201);
+    assert.equal(replay.json.invoice_number, first.json.invoice_number);
+
+    const conflict = await req('POST', '/api/v1/transactions', {
+      headers: { Authorization: `Bearer ${KASIR_TOKEN}`, 'Idempotency-Key': 'idem-key-123' },
+      body: { payment_method: 'QRIS', items: [{ variant_id: 1, quantity: 2 }] },
+    });
+    assert.equal(conflict.status, 409);
+
+    // GET /transactions/:id cek kepemilikan KASIR -> 403
+    state.txFindByPk = async () => ({ id: 77, user_id: 99, status: 'PAID' });
+    const forbiddenTx = await req('GET', '/api/transactions/77', {
+      headers: { Authorization: `Bearer ${KASIR_TOKEN}` },
+    });
+    assert.equal(forbiddenTx.status, 403);
+
+    // Body JSON > 1mb -> 413
+    const huge = JSON.stringify({ data: 'x'.repeat(1024 * 1024 + 100) });
+    const tooLarge = await req('POST', '/api/auth/login', {
+      headers: { 'Content-Type': 'application/json' },
+      body: huge,
+    });
+    assert.equal(tooLarge.status, 413);
   });
 });

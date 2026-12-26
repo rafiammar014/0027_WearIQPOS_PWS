@@ -58,6 +58,7 @@ require.cache[modelsPath] = {
       },
     },
     UserSession: {},
+    IdempotencyKey: {},
     Category: {},
     ProductVariant: {
       findOne: (...a) => state.prodFindOne(...a),

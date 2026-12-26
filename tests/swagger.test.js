@@ -37,6 +37,7 @@ require.cache[modelsPath] = {
     Sequelize,
     User: {},
     UserSession: {},
+    IdempotencyKey: {},
     Category: {},
     ProductVariant: {},
     Transaction: {},
