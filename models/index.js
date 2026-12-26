@@ -2,6 +2,7 @@ const { sequelize, Sequelize } = require('../config/db');
 
 const User = require('./user')(sequelize);
 const UserSession = require('./userSession')(sequelize);
+const IdempotencyKey = require('./idempotencyKey')(sequelize);
 const Category = require('./category')(sequelize);
 const ProductVariant = require('./productVariant')(sequelize);
 const Transaction = require('./transaction')(sequelize);
@@ -80,6 +81,7 @@ module.exports = {
   Sequelize,
   User,
   UserSession,
+  IdempotencyKey,
   Category,
   ProductVariant,
   Transaction,

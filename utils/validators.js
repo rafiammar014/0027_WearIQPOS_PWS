@@ -1,8 +1,16 @@
+const crypto = require('crypto');
+
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
 const VALID_PAYMENT_METHODS = ['TUNAI', 'QRIS', 'DEBIT'];
 const PG_INT4_MAX = 2147483647;
 const PG_NUMERIC_12_2_MAX = 9999999999.99;
+
+const hashSha256 = (value) =>
+  crypto.createHash('sha256').update(String(value)).digest('hex');
+
+const isPlainObject = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const MAX_LENGTHS = {
   nama_lengkap: 100,
@@ -138,4 +146,6 @@ module.exports = {
   wibDayStartUtc,
   addDaysToDateStr,
   parsePagination,
+  hashSha256,
+  isPlainObject,
 };
