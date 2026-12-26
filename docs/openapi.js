@@ -251,6 +251,7 @@ const aiListOperation = (summary) => ({
     { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Alias dari search.' },
     { name: 'tipe', in: 'query', schema: { type: 'string', enum: ['RESTOCK_PREDICTION', 'BESTSELLER_TREND', 'REVENUE_SUMMARY'] } },
     { name: 'type', in: 'query', schema: { type: 'string', enum: ['RESTOCK_PREDICTION', 'BESTSELLER_TREND', 'REVENUE_SUMMARY'] } },
+    ...paginationParams,
   ],
   responses: {
     200: { description: 'Riwayat insight AI berhasil dimuat.' },
@@ -384,8 +385,8 @@ const openApiSpec = {
         type: 'object',
         properties: {
           id: { type: 'string', example: '1' },
-          name: { type: 'string', example: 'Budi Owner' },
-          nama_lengkap: { type: 'string', example: 'Budi Owner' },
+          name: { type: 'string', example: 'Rafi Ammar Dinata' },
+          nama_lengkap: { type: 'string', example: 'Rafi Ammar Dinata' },
           username: { type: 'string', example: 'owner_budi' },
           email: { type: 'string', format: 'email', example: 'owner@weariq.com' },
           role: { type: 'string', enum: ['OWNER', 'KASIR'] },
@@ -606,6 +607,7 @@ const openApiSpec = {
           { name: 'search', in: 'query', schema: { type: 'string' } },
           { name: 'role', in: 'query', schema: { type: 'string', enum: ['OWNER', 'KASIR'] } },
           { name: 'include_inactive', in: 'query', schema: { type: 'string', enum: ['true', 'false'] } },
+          ...paginationParams,
         ],
         responses: {
           200: { description: 'Daftar pengguna tanpa field sensitif password_hash/refresh_token.' },
@@ -696,6 +698,7 @@ const openApiSpec = {
         parameters: [
           { name: 'q', in: 'query', schema: { type: 'string' } },
           { name: 'search', in: 'query', schema: { type: 'string' }, description: 'Alias dari q.' },
+          ...paginationParams,
         ],
         responses: {
           200: {
