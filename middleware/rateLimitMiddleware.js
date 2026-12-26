@@ -29,6 +29,13 @@ const refreshLimiter = rateLimit({
 const aiGenerateLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: parseLimit(process.env.AI_RATE_LIMIT_MAX, 15),
+  keyGenerator: (req) => {
+    if (req.user && req.user.id) {
+      return `user:${req.user.id}`;
+    }
+    return req.ip || 'unknown';
+  },
+  validate: { keyGeneratorIpFallback: false },
   standardHeaders: true,
   legacyHeaders: false,
   message: {

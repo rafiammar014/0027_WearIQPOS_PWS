@@ -73,7 +73,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(cors(corsOptions));
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 // Request Logger sederhana (tanpa query string agar parameter sensitif tidak tercatat)
 app.use((req, res, next) => {
@@ -88,8 +88,9 @@ app.get('/api-docs.json', (req, res) => {
 });
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(null, swaggerOptions));
 
-// Routing API
+// Routing API (mendukung prefix /api dan /api/v1)
 app.use('/api', apiRoutes);
+app.use('/api/v1', apiRoutes);
 
 // Health check endpoint (kontrak lama tidak diubah)
 app.get('/', (req, res) => {
@@ -133,6 +134,11 @@ app.use((err, req, res, next) => {
   if (err && err.code === 'CORS_NOT_ALLOWED') {
     return res.status(403).json({
       message: 'Origin tidak diizinkan oleh kebijakan CORS.',
+    });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({
+      message: 'Ukuran request body terlalu besar. Maksimal 1 MB.',
     });
   }
   if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err))) {

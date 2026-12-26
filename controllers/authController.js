@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Op, fn, col, where } = require('sequelize');
 const { sequelize, User, UserSession } = require('../models');
+const { getJwtSignOptions, getJwtVerifyOptions } = require('../middleware/authMiddleware');
 const {
   EMAIL_PATTERN,
   MAX_LENGTHS,
@@ -58,14 +59,12 @@ const generateTokens = (user) => {
     role: user.role,
   };
 
-  const accessToken = jwt.sign(payload, accessSecret, {
-    expiresIn: ACCESS_EXPIRES_IN,
-  });
+  const accessToken = jwt.sign(payload, accessSecret, getJwtSignOptions(ACCESS_EXPIRES_IN));
 
   const refreshToken = jwt.sign(
     { id: user.id.toString(), jti: crypto.randomUUID() },
     refreshSecret,
-    { expiresIn: REFRESH_EXPIRES_IN }
+    getJwtSignOptions(REFRESH_EXPIRES_IN)
   );
 
   return { accessToken, refreshToken };
@@ -304,7 +303,7 @@ exports.refreshToken = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(refresh_token, refreshSecret);
+      decoded = jwt.verify(refresh_token, refreshSecret, getJwtVerifyOptions());
     } catch (_) {
       return res.status(401).json({
         success: false,
@@ -395,7 +394,7 @@ exports.logout = async (req, res) => {
       const accessSecret = getAccessSecret();
       if (authHeader && authHeader.startsWith('Bearer ') && accessSecret) {
         try {
-          const decoded = jwt.verify(authHeader.split(' ')[1], accessSecret);
+          const decoded = jwt.verify(authHeader.split(' ')[1], accessSecret, getJwtVerifyOptions());
           const userId = parsePositiveInt(decoded?.id);
           if (userId) {
             await UserSession.destroy({ where: { user_id: userId } });

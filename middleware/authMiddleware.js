@@ -4,6 +4,24 @@ const { parsePositiveInt } = require('../utils/validators');
 
 const getAccessSecret = () => (process.env.JWT_ACCESS_SECRET || '').trim();
 
+const getJwtSignOptions = (expiresIn) => {
+  const options = { algorithm: 'HS256', expiresIn };
+  const issuer = (process.env.JWT_ISSUER || '').trim();
+  const audience = (process.env.JWT_AUDIENCE || '').trim();
+  if (issuer) options.issuer = issuer;
+  if (audience) options.audience = audience;
+  return options;
+};
+
+const getJwtVerifyOptions = () => {
+  const options = { algorithms: ['HS256'] };
+  const issuer = (process.env.JWT_ISSUER || '').trim();
+  const audience = (process.env.JWT_AUDIENCE || '').trim();
+  if (issuer) options.issuer = issuer;
+  if (audience) options.audience = audience;
+  return options;
+};
+
 if (!getAccessSecret()) {
   console.warn('[Auth] PERINGATAN: JWT_ACCESS_SECRET belum diatur di environment.');
 }
@@ -26,7 +44,7 @@ const verifyToken = async (req, res, next) => {
 
   const token = authHeader.split(' ')[1];
   try {
-    const decoded = jwt.verify(token, accessSecret);
+    const decoded = jwt.verify(token, accessSecret, getJwtVerifyOptions());
     if (!decoded || decoded.id === undefined || decoded.id === null) {
       return res.status(401).json({
         message: 'Token tidak valid atau telah kedaluwarsa.',
@@ -108,4 +126,6 @@ module.exports = {
   verifyToken,
   requireOwner,
   requireRole,
+  getJwtSignOptions,
+  getJwtVerifyOptions,
 };
