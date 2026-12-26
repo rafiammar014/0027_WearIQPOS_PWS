@@ -228,6 +228,20 @@ exports.generateInsight = async (req, res) => {
       hasil_analisis_ai: result.text,
     });
 
+    // Log audit JSON terstruktur tanpa prompt atau isi hasil mentah
+    console.log(
+      JSON.stringify({
+        event: 'ai_insight_generated',
+        insightId: String(created.id),
+        userId: String(req.user.id),
+        type,
+        provider: result.providerUsed,
+        model: result.modelUsed,
+        latencyMs: result.latencyMs ?? null,
+        tokenUsage: result.tokenUsage ?? null,
+      })
+    );
+
     return res
       .status(201)
       .json(envelope(true, 'Analisis AI berhasil dibuat.', mapRow(created)));

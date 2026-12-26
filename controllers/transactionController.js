@@ -5,6 +5,7 @@ const {
   TransactionItem,
   ProductVariant,
   User,
+  IdempotencyKey,
 } = require('../models');
 const {
   VALID_PAYMENT_METHODS,
@@ -19,6 +20,7 @@ const {
   wibDayStartUtc,
   addDaysToDateStr,
   parsePagination,
+  hashSha256,
 } = require('../utils/validators');
 
 const safeRollback = async (t) => {
@@ -35,6 +37,7 @@ const mapTransactionRow = (row, items = []) => ({
   id: row.id.toString(),
   invoice_number: row.kode_invoice,
   status: row.status || 'PAID',
+  voided_at: row.voided_at || null,
   cashier_id: row.user_id.toString(),
   cashier_name: row.user ? row.user.nama_lengkap : '',
   customer_name: row.nama_pelanggan,
@@ -69,11 +72,22 @@ exports.getTransactions = async (req, res) => {
       end_date: endDate,
       cashier_id: cashierId,
       payment_method: paymentMethod,
+      status: statusFilter,
       include_void,
     } = req.query;
 
     const whereClause = {};
-    if (include_void !== 'true') {
+    if (statusFilter !== undefined && statusFilter !== '') {
+      const normalizedStatus = String(statusFilter).trim().toUpperCase();
+      if (!['PAID', 'VOID', 'ALL'].includes(normalizedStatus)) {
+        return res.status(400).json({
+          message: 'Filter status hanya boleh PAID, VOID, atau ALL.',
+        });
+      }
+      if (normalizedStatus !== 'ALL') {
+        whereClause.status = normalizedStatus;
+      }
+    } else if (include_void !== 'true') {
       whereClause.status = { [Op.ne]: 'VOID' };
     }
 
@@ -229,6 +243,14 @@ exports.getTransactionById = async (req, res) => {
       return res.status(404).json({ message: 'Transaksi tidak ditemukan.' });
     }
 
+    const actorId = parsePositiveInt(req.user?.id);
+    const isOwner = req.user?.role?.toUpperCase() === 'OWNER';
+    if (!isOwner && String(row.user_id) !== String(actorId)) {
+      return res.status(403).json({
+        message: 'Anda tidak memiliki izin untuk melihat transaksi kasir lain.',
+      });
+    }
+
     return res.json(mapTransactionRow(row, (row.items || []).map(mapTxItem)));
   } catch (error) {
     console.error('[Transactions] Error in getTransactionById:', error);
@@ -304,8 +326,51 @@ exports.createTransaction = async (req, res) => {
     .map(([variant_id, quantity]) => ({ variant_id, quantity }))
     .sort((a, b) => a.variant_id - b.variant_id);
 
+  // Idempotency-Key opsional (1-128 karakter) untuk mencegah transaksi ganda saat retry jaringan
+  const rawIdemKey = req.headers?.['idempotency-key'];
+  let idempotencyKey = null;
+  let requestHash = null;
+  if (rawIdemKey !== undefined) {
+    if (typeof rawIdemKey !== 'string' || rawIdemKey.trim().length < 1 || rawIdemKey.trim().length > 128) {
+      return res.status(400).json({
+        message: 'Header Idempotency-Key harus berupa string 1-128 karakter.',
+      });
+    }
+    idempotencyKey = rawIdemKey.trim();
+    requestHash = hashSha256(
+      JSON.stringify({
+        customer_name: typeof customer_name === 'string' ? customer_name.trim() : null,
+        payment_method: payMethod,
+        amount_paid: payMethod === 'TUNAI' ? roundMoney(parsedPaidInput) : null,
+        note: typeof note === 'string' ? note.trim() : null,
+        items: sortedItems,
+      })
+    );
+  }
+
   const t = await sequelize.transaction();
   try {
+    if (idempotencyKey) {
+      await sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:lockKey))', {
+        replacements: { lockKey: `weariq_idem_${userId}_${idempotencyKey}` },
+        transaction: t,
+      });
+
+      const existingIdem = await IdempotencyKey.findOne({
+        where: { user_id: userId, idempotency_key: idempotencyKey },
+        transaction: t,
+      });
+      if (existingIdem) {
+        if (existingIdem.request_hash !== requestHash) {
+          await safeRollback(t);
+          return res.status(409).json({
+            message: 'Idempotency-Key sudah digunakan dengan payload transaksi yang berbeda.',
+          });
+        }
+        await t.commit();
+        return res.status(existingIdem.response_status).json(existingIdem.response_body);
+      }
+    }
     const verifiedItems = [];
     let calculatedTotal = 0;
     let totalItemsCount = 0;
@@ -457,12 +522,11 @@ exports.createTransaction = async (req, res) => {
       });
     }
 
-    await t.commit();
-
-    return res.status(201).json({
+    const responseBody = {
       id: newTx.id.toString(),
       invoice_number: newTx.kode_invoice,
       status: newTx.status || 'PAID',
+      voided_at: newTx.voided_at || null,
       cashier_id: newTx.user_id.toString(),
       cashier_name: req.user?.nama_lengkap || req.user?.name || 'Kasir',
       customer_name: newTx.nama_pelanggan,
@@ -473,7 +537,24 @@ exports.createTransaction = async (req, res) => {
       note: newTx.catatan || '',
       created_at: newTx.created_at,
       items: savedItems,
-    });
+    };
+
+    if (idempotencyKey) {
+      await IdempotencyKey.create(
+        {
+          user_id: userId,
+          idempotency_key: idempotencyKey,
+          request_hash: requestHash,
+          response_status: 201,
+          response_body: responseBody,
+        },
+        { transaction: t }
+      );
+    }
+
+    await t.commit();
+
+    return res.status(201).json(responseBody);
   } catch (error) {
     await safeRollback(t);
     if (error.name === 'SequelizeUniqueConstraintError') {
@@ -620,14 +701,15 @@ exports.updateTransaction = async (req, res) => {
 exports.exportTransactions = async (req, res) => {
   try {
     const rawPeriod = String(req.query.period || 'ALL').toUpperCase().trim();
-    const { start_date: startDate, end_date: endDate } = req.query;
+    const { start_date: startDate, end_date: endDate, include_void: includeVoid } = req.query;
 
     const allowedPeriods = ['ALL', 'TODAY', '7D', '30D'];
     const period = allowedPeriods.includes(rawPeriod) ? rawPeriod : 'ALL';
 
-    const whereClause = {
-      status: { [Op.ne]: 'VOID' },
-    };
+    const whereClause = {};
+    if (includeVoid !== 'true') {
+      whereClause.status = { [Op.ne]: 'VOID' };
+    }
 
     if (startDate || endDate) {
       let parsedStart = null;
@@ -719,6 +801,7 @@ exports.exportTransactions = async (req, res) => {
       return {
         id: row.id.toString(),
         kode_invoice: row.kode_invoice,
+        status: row.status || 'PAID',
         created_at: row.created_at,
         nama_pelanggan: row.nama_pelanggan || 'Pelanggan Umum',
         nama_kasir: row.user ? row.user.nama_lengkap : 'Kasir Toko',
@@ -732,8 +815,9 @@ exports.exportTransactions = async (req, res) => {
       };
     });
 
-    const totalOmzet = transactions.reduce((sum, tx) => sum + tx.total_harga, 0);
-    const totalItemTerjual = transactions.reduce((sum, tx) => sum + tx.total_item, 0);
+    const activeTransactions = transactions.filter((tx) => tx.status !== 'VOID');
+    const totalOmzet = activeTransactions.reduce((sum, tx) => sum + tx.total_harga, 0);
+    const totalItemTerjual = activeTransactions.reduce((sum, tx) => sum + tx.total_item, 0);
 
     return res.json({
       success: true,
@@ -741,7 +825,7 @@ exports.exportTransactions = async (req, res) => {
       data: {
         period,
         summary: {
-          total_transaksi: transactions.length,
+          total_transaksi: activeTransactions.length,
           total_omzet: totalOmzet,
           total_item_terjual: totalItemTerjual,
         },

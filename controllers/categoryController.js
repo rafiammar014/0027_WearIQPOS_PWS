@@ -73,6 +73,34 @@ exports.getCategories = async (req, res) => {
   }
 };
 
+exports.getCategoryById = async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: 'ID kategori tidak valid.' });
+    }
+
+    const category = await Category.findByPk(id);
+    if (!category) {
+      return res.status(404).json({ message: 'Kategori tidak ditemukan.' });
+    }
+
+    const activeCount = await ProductVariant.count({
+      where: { category_id: id, is_active: true },
+    });
+
+    return res.json({
+      id: category.id.toString(),
+      name: category.nama_kategori,
+      description: category.deskripsi || '',
+      total_produk: activeCount,
+    });
+  } catch (error) {
+    console.error('[Categories] Error in getCategoryById:', error);
+    return res.status(500).json({ message: 'Gagal memuat detail kategori.' });
+  }
+};
+
 exports.createCategory = async (req, res) => {
   try {
     const { name, description } = req.body || {};

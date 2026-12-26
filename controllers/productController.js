@@ -28,10 +28,10 @@ const mapProductRow = (row, includeCost = true) => {
     stock: parseInt(row.stok, 10),
     image_url: row.local_image_uri || null,
     min_stock: parseInt(row.batas_stok_min, 10),
-    is_active: row.is_active !== false,
   };
   if (includeCost) {
     item.cost_price = parseFloat(row.harga_modal);
+    item.is_active = row.is_active !== false;
   }
   return item;
 };

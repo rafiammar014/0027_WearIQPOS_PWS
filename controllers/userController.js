@@ -134,6 +134,27 @@ exports.getUsers = async (req, res) => {
   }
 };
 
+exports.getUserById = async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json(envelope(false, 'ID pengguna tidak valid.'));
+    }
+
+    const user = await User.findByPk(id, {
+      attributes: PUBLIC_ATTRIBUTES,
+    });
+    if (!user) {
+      return res.status(404).json(envelope(false, 'Pengguna tidak ditemukan.'));
+    }
+
+    return res.json(envelope(true, 'Detail pengguna berhasil dimuat.', mapUserRow(user)));
+  } catch (error) {
+    console.error('[Users] Error in getUserById:', error);
+    return res.status(500).json(envelope(false, 'Gagal memuat detail pengguna.'));
+  }
+};
+
 exports.createUser = async (req, res) => {
   try {
     const body = { ...(req.body || {}) };
