@@ -100,7 +100,7 @@ async function seedDatabase() {
 
     const defaultUsers = [
       {
-        nama_lengkap: 'Budi Owner',
+        nama_lengkap: 'Rafi Ammar Dinata',
         username: 'owner_budi',
         email: 'owner@weariq.com',
         password_hash: ownerPasswordHash,
