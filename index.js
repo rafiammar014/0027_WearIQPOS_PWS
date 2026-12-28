@@ -1,3 +1,4 @@
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const swaggerUi = require('swagger-ui-express');
@@ -47,21 +48,34 @@ const parseAllowedOrigins = () =>
     .map((item) => item.trim())
     .filter(Boolean);
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    if (!origin) {
-      return callback(null, true);
-    }
-    const allowedOrigins = parseAllowedOrigins();
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    const err = new Error('Origin tidak diizinkan oleh kebijakan CORS.');
-    err.status = 403;
-    err.code = 'CORS_NOT_ALLOWED';
-    return callback(err);
-  },
-  credentials: true,
+const getRequestOrigin = (req) => {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto = protoHeader
+    ? String(protoHeader).split(',')[0].trim()
+    : req.protocol || 'http';
+  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+  if (!hostHeader) return null;
+  const host = String(hostHeader).split(',')[0].trim();
+  return `${proto}://${host}`;
+};
+
+const corsOptionsDelegate = (req, callback) => {
+  const origin = req.headers.origin;
+  if (!origin) {
+    return callback(null, { origin: true, credentials: true });
+  }
+  const sameOrigin = getRequestOrigin(req);
+  if (sameOrigin && origin === sameOrigin) {
+    return callback(null, { origin: true, credentials: true });
+  }
+  const allowedOrigins = parseAllowedOrigins();
+  if (allowedOrigins.includes(origin)) {
+    return callback(null, { origin: true, credentials: true });
+  }
+  const err = new Error('Origin tidak diizinkan oleh kebijakan CORS.');
+  err.status = 403;
+  err.code = 'CORS_NOT_ALLOWED';
+  return callback(err);
 };
 
 // Middleware Global (security headers dasar)
@@ -72,7 +86,7 @@ app.use((req, res, next) => {
   res.setHeader('X-XSS-Protection', '0');
   next();
 });
-app.use(cors(corsOptions));
+app.use(cors(corsOptionsDelegate));
 app.use(express.json({ limit: '1mb' }));
 
 // Request Logger sederhana (tanpa query string agar parameter sensitif tidak tercatat)
@@ -121,6 +135,36 @@ app.get('/health', async (req, res) => {
     });
   }
 });
+
+// Web Chatbot UI statis (CSP ketat HANYA di /chat agar Swagger UI CDN /api-docs tetap aman)
+const chatCsp = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "font-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+app.use('/chat', (req, res, next) => {
+  res.setHeader('Content-Security-Policy', chatCsp);
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  next();
+});
+app.get('/chat', (req, res, next) => {
+  if (req.originalUrl.split('?')[0] === '/chat') {
+    return res.redirect(302, '/chat/');
+  }
+  return next();
+});
+app.use('/chat', express.static(path.join(__dirname, 'public', 'chat'), {
+  index: 'index.html',
+  maxAge: 0,
+  etag: true,
+}));
 
 // Global 404 handler
 app.use((req, res) => {

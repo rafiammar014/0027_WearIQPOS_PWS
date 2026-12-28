@@ -1000,6 +1000,81 @@ const openApiSpec = {
       put: aiUpdateOperation('Alias perbarui judul & catatan owner insight AI (khusus OWNER)'),
       delete: aiDeleteOperation('Alias hapus log insight AI (khusus OWNER)'),
     },
+    '/api/chat/message': {
+      post: {
+        tags: ['AI Chatbot'],
+        summary: 'Kirim pesan ke WearIQ Assistant (2 arah, read-only, OWNER & KASIR)',
+        description: 'Chatbot kontekstual 3 tahap (intent JSON → RBAC allowlist di server → sintesis fakta dari <DATA_TOKO>). Tidak menyimpan ke tabel database baru dan tidak menulis ke ai_insight_logs. Juga tersedia pada prefix /api/v1/chat/message.',
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['message'],
+                properties: {
+                  message: { type: 'string', minLength: 1, maxLength: 800, example: 'Bandingkan omzet 7 hari terakhir dengan minggu sebelumnya' },
+                  history: {
+                    type: 'array',
+                    maxItems: 12,
+                    items: {
+                      type: 'object',
+                      required: ['role', 'content'],
+                      properties: {
+                        role: { type: 'string', enum: ['user', 'assistant'] },
+                        content: { type: 'string', maxLength: 1200 },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          200: {
+            description: 'Balasan chatbot berhasil dibuat.',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    success: { type: 'boolean', example: true },
+                    message: { type: 'string', example: 'OK' },
+                    data: {
+                      type: 'object',
+                      properties: {
+                        reply: { type: 'string' },
+                        intent: { type: 'string' },
+                        restricted: { type: 'boolean' },
+                        period: {
+                          nullable: true,
+                          type: 'object',
+                          properties: {
+                            start_date: { type: 'string' },
+                            end_date: { type: 'string' },
+                          },
+                        },
+                        quick_replies: { type: 'array', items: { type: 'string' } },
+                        data_freshness_wib: { type: 'string' },
+                        provider_used: { type: 'string' },
+                        model_used: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          400: envelopeErrorResponse('Pesan kosong, melebihi 800 karakter, atau history tidak valid (mis. role: system).'),
+          401: errorResponse('Token autentikasi tidak valid atau tidak ditemukan.'),
+          403: envelopeErrorResponse('Role tidak diizinkan atau akun dinonaktifkan.'),
+          429: envelopeErrorResponse('Melewati batas rate limit chatbot (CHAT_RATE_LIMIT_MAX).'),
+          502: envelopeErrorResponse('Layanan asisten AI sedang tidak tersedia.'),
+        },
+      },
+    },
   },
 };
 
