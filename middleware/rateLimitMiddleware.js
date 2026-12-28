@@ -45,8 +45,28 @@ const aiGenerateLimiter = rateLimit({
   },
 });
 
+const chatLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: parseLimit(process.env.CHAT_RATE_LIMIT_MAX, 20),
+  keyGenerator: (req) => {
+    if (req.user && req.user.id) {
+      return `user:${req.user.id}`;
+    }
+    return req.ip || 'unknown';
+  },
+  validate: { keyGeneratorIpFallback: false },
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Terlalu banyak pesan chatbot dalam waktu singkat. Silakan tunggu sebentar.',
+    data: null,
+  },
+});
+
 module.exports = {
   authLimiter,
   refreshLimiter,
   aiGenerateLimiter,
+  chatLimiter,
 };
